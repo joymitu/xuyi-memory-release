@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installRhythm, typingDelay } from './rhythm.js';
-import { apply, archiveEvent, archiveGroupEvents, bubbleHint, createLogicLoader, dshPython, fallbackInterpreter, findProjectDir, logicFileOf, notePrompt, noteScopeKey, parseDiary, parseGroupLines, parseNoteLines, pickBubbleCount, recordFailure, resolveNoteRoute, resolvePeer, resolveRuntime, resolveScope, startBoardNotes, sweepBoardNotes, venvPython } from './index.js';
+import { apply, archiveEvent, archiveGroupEvents, bubbleHint, createLogicLoader, dshPython, fallbackInterpreter, findProjectDir, logicFileOf, notePrompt, onDispose, noteScopeKey, parseDiary, parseGroupLines, parseNoteLines, pickBubbleCount, recordFailure, resolveNoteRoute, resolvePeer, resolveRuntime, resolveScope, startBoardNotes, sweepBoardNotes, venvPython } from './index.js';
 
 test('official mapping gates private chats and carries identity over a new session', t => {
   const folder = mkdtempSync(join(tmpdir(), 'xuyi-dsh-'));
@@ -2250,4 +2250,44 @@ test('diary: turning pages goes one way for the next day and the other way for t
   assert.match(page, /@keyframes leafBack \{ from \{ transform: rotateY\(-108deg\)/);
   assert.match(page, /prefers-reduced-motion: reduce\)'\)\.matches/);    // 关了动画就直接换页
   assert.doesNotMatch(page, /turn-out|turnIn/);                           // 旧的「歪一下再弹回」不再用
+});
+
+test('cordis 4 hosts: cleanup rides on ctx.effect, so disabling or replacing the plugin really stops it', async t => {
+  // DSH 的 cordis 4 不再发 'dispose' 事件：ctx.on('dispose') 永远不触发，清理只能挂在 effect 上。
+  class FakeBot { async sendMarkdown() { return 1; } }
+  const original = FakeBot.prototype.sendMarkdown;
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-effect-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const disposers = [];
+  const listened = [];
+  const scope = () => ({ effect: execute => { const off = execute(); disposers.push(off); return off; },
+    on: name => { listened.push(name); return () => {}; } });
+  const routes = new Set();
+  let handler = null;
+  const ctx = { ...scope(), systemPrompt: { context: () => {} }, tools: { register: () => {} },
+    get: () => ({ requestRejection: () => 0 }),
+    inject: (deps, fn) => fn({ ...scope(), webServer: { register: route => {
+      routes.add(route); handler = route.handler; return () => routes.delete(route); } } }) };
+  apply(ctx, { projectDir: dirname(dirname(fileURLToPath(import.meta.url))), dbPath: join(folder, 'm.sqlite'),
+    prefsPath: join(folder, 'p.json'), homeDir: folder, sdkLoader: async () => ({ QQBot: FakeBot }) });
+  await new Promise(done => setTimeout(done, 20));
+  assert.equal(routes.size, 1);
+  assert.notEqual(FakeBot.prototype.sendMarkdown, original);
+  assert.equal(listened.includes('dispose'), false);              // 不再挂永远不会触发的监听
+  for (const off of disposers.splice(0).reverse()) off();         // 插件停用 / 被新版替换
+  assert.equal(routes.size, 0);                                   // 旧路由撤掉，新版才接得上 /xuyi
+  assert.equal(FakeBot.prototype.sendMarkdown, original);         // 气泡节奏还原
+  let status = 0;
+  handler({ url: '/xuyi/setup/update', method: 'GET', headers: {} },
+    { writeHead: code => { status = code; }, setHeader() {}, end() {} });
+  assert.equal(status, 503);                                      // 行为模块已停：残留的引用也不再干活
+});
+
+test('onDispose: falls back to the dispose event on hosts without effect, and cleans up at once on a stopped plugin', () => {
+  const calls = [];
+  let listener = null;
+  onDispose({ on: (name, fn) => { if (name === 'dispose') listener = fn; } }, () => calls.push('event'));
+  listener();
+  onDispose({ effect: () => { throw new Error('INACTIVE_EFFECT'); } }, () => calls.push('now'));
+  assert.deepEqual(calls, ['event', 'now']);
 });

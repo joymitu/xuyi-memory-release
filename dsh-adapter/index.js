@@ -18,6 +18,17 @@ export const inject = ['tools', 'systemPrompt'];
 
 const packageDir = dirname(fileURLToPath(import.meta.url));
 
+// 插件停用、更新或热替换时要跑的清理。DSH 用的 cordis 4 没有 'dispose' 事件了，
+// ctx.on('dispose') 只是挂了个永远不会触发的监听：旧的路由、行为模块和定时器会一直留着。
+// 清理要挂在 ctx.effect 上，跟着插件的生命周期走；没有 effect 的旧宿主才退回 'dispose' 事件。
+// 插件已经停下（effect 会抛错）时就地清理，免得漏掉。
+export function onDispose(ctx, cleanup) {
+  if (typeof ctx?.effect === 'function') {
+    try { ctx.effect(() => cleanup, 'xuyi-memory cleanup'); return; } catch { cleanup(); return; }
+  }
+  ctx?.on?.('dispose', cleanup);
+}
+
 // /xuyi 下所有接口（日记、记忆、备份、导入、设置）先过 DSH 自己的访问检查：
 // 要带 DSH 登录后发的 cookie，并且 Host/Origin 是本机同源。别的网页即使知道端口，也读不到、写不了。
 // 这里是外壳，装好后不会被旧的 logic.js 绕过；查不到检查服务、或检查本身出错，一律拒绝，不放行。
@@ -164,7 +175,7 @@ export function apply(ctx, config = {}) {
     fallbackDir: packageDir, boot: () => bootCreate(ctx, config, host) });
   try { loader.start(); } catch (error) { warn(`续忆没能启动：${error?.message ?? error}`); }
 
-  ctx.on('dispose', () => { lifetime.abort(); loader.stop(); });
+  onDispose(ctx, () => { lifetime.abort(); loader.stop(); });
 
   maybePrepare(runtime, { enabled: config.prepare !== false });
 
@@ -184,7 +195,7 @@ export function apply(ctx, config = {}) {
           }
           return route(req, res);
         }) });
-        if (typeof off === 'function') web.on?.('dispose', off);
+        if (typeof off === 'function') onDispose(web, off);
       } catch (error) { warn(`日记本路由注册失败：${error?.message ?? error}`); }
     });
   }
@@ -197,7 +208,7 @@ export function apply(ctx, config = {}) {
       const uninstall = installRhythm(sdk?.QQBot ?? sdk?.default?.QQBot);
       if (!uninstall) return;
       if (lifetime.signal.aborted) uninstall();
-      else ctx.on('dispose', uninstall);
+      else onDispose(ctx, uninstall);
     }).catch(() => warn('QQ SDK 不可用，气泡之间不加停顿'));
   }
 
