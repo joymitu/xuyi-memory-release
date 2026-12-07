@@ -330,6 +330,41 @@ test('automatic recall waits for the in-flight write of the current message', as
   send('s2', { type: 'turn/end' });
 });
 
+test('small talk does not wait for the in-flight write before the reply', async t => {
+  // 每句都要启动一次 Python 存档（约半秒）。闲聊不查记忆，不该为它白等，否则每条回复都被拖慢。
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-nowait-'));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const prefsPath = join(folder, 'prefs.json');
+  writeFileSync(prefsPath, JSON.stringify({ sessionIds: { 'qqbot:bot:c2c:person': 's1' } }));
+  const handlers = {};
+  let context, tool;
+  apply({ on: (name, fn) => { handlers[name] = fn; },
+    systemPrompt: { context: spec => { context = spec; } },
+    tools: { register: spec => { tool = spec; } } },
+  { projectDir: dirname(dirname(fileURLToPath(import.meta.url))), dbPath: join(folder, 'memory.sqlite'), prefsPath,
+    sessionSnapshot: false });
+  t.after(() => handlers.dispose());
+  const send = (id, event) => handlers['session/event']({ id }, event);
+  const step = async message => {
+    const decision = { kind: 'enter', messages: [message.data] };
+    const started = performance.now();
+    const result = await handlers['agent/pre-step']({ agent: { id: 's1' }, messages: [message.data],
+      signal: new AbortController().signal }, async () => decision);
+    return { result, decision, ms: performance.now() - started };
+  };
+
+  send('s1', { type: 'turn/start' });
+  const chat = user(1, '今天加班到九点，好累啊');
+  send('s1', chat);                                   // 存档刚开始，还没写完
+  const quick = await step(chat);
+  assert.equal(quick.result, quick.decision);
+  assert.ok(quick.ms < 50, `闲聊不该等存档，实际等了 ${Math.round(quick.ms)} 毫秒`);
+  assert.equal(context.text({ agent: { id: 's1' } }), '');
+  // 没等也照样存下来了：下一轮能查到。
+  assert.match(await tool.execute({ query: '加班' }, { agent: { id: 's1' } }), /加班到九点/);
+  send('s1', { type: 'turn/end' });
+});
+
 test('project directory is discovered on Windows and macOS without host config', t => {
   const home = mkdtempSync(join(tmpdir(), 'xuyi-home-'));
   t.after(() => rmSync(home, { recursive: true }));

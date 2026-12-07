@@ -1097,6 +1097,20 @@ export function create(ctx, config = {}, host) {
         || lifetime.signal.aborted || signal.aborted) return decision;
     // 群聊：只在她要回话、且这句像在问记忆时，查本群的记忆（不碰私聊）；没有开场快照。
     const group = turn.peer.startsWith('qq:group:');
+    const users = messages.filter(message => message.source?.kind === 'user');
+    if (users.length !== 1 || !decision.messages.includes(users[0])) return decision;
+    // 先看这一轮要不要查，再决定等不等存档：闲聊不查，就不该为存档白等（每句要启动一次 Python，
+    // 约半秒，档案越大越久），否则每条回复都被拖慢。
+    let asked = null;
+    let query = '';
+    if (group) {
+      turn.speaker = groupSpeaker(users[0]);
+      asked = groupQuestion(users[0]);
+      if (!asked) return decision;
+    } else {
+      query = userText(users[0], config.autoRelated === true);
+      if (!query && !turn.snapshot) return decision;
+    }
     // The host enters this hook right after emitting the user message, so its own write is
     // usually still in flight. Wait for it (bounded); skipping here meant never auto-recalling.
     if (state.queueSize > 0) {
@@ -1109,12 +1123,7 @@ export function create(ctx, config = {}, host) {
     }
     const scope = scopeOf(sessionId);
     if (!scope || turn.peer !== scope) return decision;
-    const users = messages.filter(message => message.source?.kind === 'user');
-    if (users.length !== 1 || !decision.messages.includes(users[0])) return decision;
     if (group) {
-      turn.speaker = groupSpeaker(users[0]);
-      const asked = groupQuestion(users[0]);
-      if (!asked) return decision;
       const groupSignal = AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(autoDeadline)]);
       try {
         const result = await callCore(runtime, dbPath, ['recall', scope, '--group', '--speaker', asked.speaker,
@@ -1128,8 +1137,6 @@ export function create(ctx, config = {}, host) {
       }
       return decision;
     }
-    const query = userText(users[0], config.autoRelated === true);
-    if (!query && !turn.snapshot) return decision;
     turn.snapshot = false;
     if (!query) state.snapshotted.add(sessionId);
     const lookupSignal = AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(autoDeadline)]);
