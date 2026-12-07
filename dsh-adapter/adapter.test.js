@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installRhythm, typingDelay } from './rhythm.js';
 import { installRotation } from './rotate.js';
-import { apply, archiveEvent, archiveGroupEvents, bubbleHint, createLogicLoader, dshPython, fallbackInterpreter, findProjectDir, logicFileOf, loadSessionManager, notePrompt, onDispose, createLengthTracker, promptTokensOf, noteScopeKey, parseDiary, parseGroupLines, parseNoteLines, pickBubbleCount, recordFailure, resolveNoteRoute, resolvePeer, resolveRuntime, resolveScope, startBoardNotes, sweepBoardNotes, venvPython } from './index.js';
+import { apply, archiveEvent, archiveGroupEvents, bubbleHint, createHistory, createLogicLoader, dshPython, fallbackInterpreter, findProjectDir, logicFileOf, loadSessionManager, notePrompt, onDispose, createLengthTracker, promptTokensOf, noteScopeKey, parseDiary, parseGroupLines, parseNoteLines, pickBubbleCount, recordFailure, resolveNoteRoute, resolvePeer, resolveRuntime, resolveScope, startBoardNotes, sweepBoardNotes, venvPython } from './index.js';
 
 test('official mapping gates private chats and carries identity over a new session', t => {
   const folder = mkdtempSync(join(tmpdir(), 'xuyi-dsh-'));
@@ -2420,4 +2420,179 @@ test('auto new: default threshold is about 43k tokens and 3 quiet hours', () => 
   clock += 0.2 * 3600_000;
   assert.equal(tracker.shouldStartFresh({ scope: 'c2c', sessionId: 'long' }), true);
   assert.equal(tracker.shouldStartFresh({ scope: 'c2c', sessionId: 'short' }), false);  // 不到 4.3 万
+});
+
+// ---- 装续忆之前的聊天：提示导入 ----
+
+const projectRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+const said = (seq, text) => ({ type: 'assistant/message', surfaceOp: 'append', seq, time: 1794050000000 + seq,
+  data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } });
+
+function realCore(dbPath) {
+  const { execFile } = process.getBuiltinModule('node:child_process');
+  return (args, input) => new Promise((done, fail) => {
+    const child = execFile(venvPython(projectRoot), ['-m', 'xuyi', '--db', dbPath, ...args],
+      { cwd: projectRoot, env: { ...process.env, PYTHONUTF8: '1' } },
+      (error, stdout) => error ? fail(error) : done(JSON.parse(stdout)));
+    child.stdin.end(input);
+  });
+}
+
+function fakePersistence(sessions) {
+  const opened = [];
+  return { opened, async open(id, access) {
+    opened.push([id, access]);
+    if (!(id in sessions)) throw new Error(`session ${id} not found`);
+    return { read: async () => ({ eventState: 'complete', events: sessions[id] }), close: async () => {} };
+  } };
+}
+
+test('history: counts what was said before the install, imports it once, and never re-adds what is already there', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-history-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const prefs = join(folder, 'prefs.json');
+  writeFileSync(prefs, JSON.stringify({ sessionIds: { 'qqbot:app:c2c:person': 'old', 'qqbot:app:group:room': 'g',
+    'qqbot:app:c2c:gone': 'deleted-file', 'something:else': 'x' } }));
+  const persistence = fakePersistence({
+    old: [{ type: 'turn/start', seq: 0, time: 1794050000000 }, user(1, '我的猫叫团子。'), said(2, '团子好可爱！'),
+      user(3, '我对芒果过敏。'), { ...user(4, '投影出来的'), surfaceOp: 'replace' }],
+    g: [user(1, '[小王 (0123456789ABCDEF)] 周六去爬山\n[小李 (FEDCBA9876543210)] 我带水')],
+  });
+  const core = realCore(join(folder, 'm.sqlite'));
+  let clock = 0;
+  const history = createHistory({ prefsFile: prefs, getPersistence: () => persistence, core, now: () => clock });
+  // 装上之后实时存下的那句（第 3 句）已经在档案里，不算待导入。
+  const live = archiveEvent(resolvePeer(prefs, 'old'), 'old', user(3, '我对芒果过敏。'));
+  await core(['ingest', '-'], JSON.stringify([live]));
+  const first = await history.scan();
+  assert.deepEqual({ ...first, checkedAt: undefined },
+    { available: true, pending: 4, total: 5, sessions: 2, checkedAt: undefined });
+  assert.ok(persistence.opened.every(([, access]) => access === 'read'));   // 只读，不碰正在写的对话
+  const reads = persistence.opened.length;
+  await history.scan();
+  assert.equal(persistence.opened.length, reads);                            // 一分钟内复用
+  const done = await history.importAll();
+  assert.equal(done.imported, 4);
+  assert.equal(done.pending, 0);
+  assert.equal((await history.importAll()).imported, 0);                   // 再点一次不重复
+  const scope = 'qq:c2c:' + resolvePeer(prefs, 'old');
+  assert.deepEqual(await core(['known', '-'], JSON.stringify([[scope, 'dsh:old:1'], [scope, 'dsh:old:2'], [scope, 'dsh:old:4']])),
+    { total: 3, known: 2 });                                                 // 投影出来的不进档
+  // DSH 没提供对话存储（旧版本）：不提示，也不报错。
+  const blind = createHistory({ prefsFile: prefs, getPersistence: () => undefined, core });
+  assert.deepEqual(await blind.scan(), { available: false, pending: 0, sessions: 0 });
+});
+
+test('history route: shows the count and imports only on an explicit same-origin request', async () => {
+  const { createBoardRoute } = await import('./index.js');
+  const calls = [];
+  const history = { scan: async () => { calls.push('scan'); return { available: true, pending: 12, sessions: 1 }; },
+    importAll: async () => { calls.push('import'); return { imported: 12, available: true, pending: 0, sessions: 1 }; } };
+  const handler = createBoardRoute(async () => { throw new Error('board not needed'); }, null, null, history);
+  let res = await hit(handler, '/xuyi/setup/history');
+  assert.equal(JSON.parse(res.body.toString('utf8')).pending, 12);
+  assert.equal((await post(handler, '/xuyi/setup/history', {}, { 'x-xuyi-setup': '' })).status, 403);
+  assert.equal((await post(handler, '/xuyi/setup/history', {}, { 'content-type': 'text/plain' })).status, 415);
+  assert.equal((await post(handler, '/xuyi/setup/history', {}, { host: 'evil.example' })).status, 403);
+  assert.deepEqual(calls, ['scan']);
+  res = await post(handler, '/xuyi/setup/history', {});
+  assert.equal(JSON.parse(res.body.toString('utf8')).imported, 12);
+  history.importAll = async () => { throw new Error('读不到 DSH 的对话记录'); };
+  res = await post(handler, '/xuyi/setup/history', {});
+  assert.equal(res.status, 500);
+  assert.match(res.body.toString('utf8'), /读不到/);
+});
+
+test('auto new: what the old conversation holds goes into the archive before switching; if it cannot, no switch', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-autonew-history-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const key = 'qqbot:app:c2c:u1';
+  const oldId = `session-old-${key}`;
+  const prefs = join(folder, 'p.json');
+  writeFileSync(prefs, JSON.stringify({ sessionIds: { [key]: oldId } }));
+  const run = async (persistence) => {
+    const dir = mkdtempSync(join(folder, 'run-'));
+    writeFileSync(join(dir, 'session-length.json'), JSON.stringify({ sessions: { [oldId]: { tokens: 50_000, at: 0 } } }));
+    const Manager = fakeQqManagerClass();
+    const disposers = [];
+    apply({ effect: execute => { const off = execute(); disposers.push(off); return off; }, on: () => () => {},
+      get: name => name === 'sessionPersistence' ? persistence : undefined,
+      systemPrompt: { context: () => {} }, tools: { register: () => {} } },
+    { projectDir: projectRoot, dbPath: join(dir, 'm.sqlite'), prefsPath: prefs, homeDir: folder, bubbleDelay: false,
+      diary: false, sessionManagerLoader: async () => Manager });
+    await new Promise(done => setTimeout(done, 20));
+    const manager = new Manager();
+    const { sessionId } = await manager.getOrCreate('c2c', 'u1');
+    for (const off of disposers.splice(0).reverse()) off?.();
+    return { sessionId, core: realCore(join(dir, 'm.sqlite')) };
+  };
+  const scope = 'qq:c2c:' + resolvePeer(prefs, oldId);
+  const before = await run(fakePersistence({ [oldId]: [user(1, '我的猫叫团子。'), said(2, '记住啦')] }));
+  assert.equal(before.sessionId, 'session-new-1');                          // 换了
+  assert.deepEqual(await before.core(['known', '-'], JSON.stringify([[scope, `dsh:${oldId}:1`], [scope, `dsh:${oldId}:2`]])),
+    { total: 2, known: 2 });                                                 // 换之前已经补进档案
+  const blind = await run(undefined);                                        // 读不到旧对话：这次不换
+  assert.equal(blind.sessionId, oldId);
+});
+
+test('history page: tells how many lines from before the install are missing, imports on a click, and can be put off', async () => {
+  const page = readFileSync(new URL('../xuyi/board.html', import.meta.url), 'utf8');
+  assert.match(page, /id="historyBar"/);
+  assert.match(page, /id="stepHistory"/);
+  assert.match(page, /initUpdate\(\);\s*initHistory\(\);/);
+  const script = page.slice(page.indexOf('// ---- 装续忆之前的聊天'), page.indexOf('// ---- 引导：'));
+  const element = () => {
+    const el = { hidden: true, className: '', listeners: {}, _html: '' };
+    Object.defineProperty(el, 'innerHTML', { get: () => el._html, set: html => { el._html = html; el.listeners = {}; } });
+    el.querySelector = selector => {
+      const name = selector.slice(1, -1);
+      return el._html.includes(name) ? { addEventListener: (_, fn) => { el.listeners[name] = fn; } } : null;
+    };
+    return el;
+  };
+  const make = (state, post) => {
+    const bar = element(), step = element(), store = new Map(), posted = [];
+    const document = { getElementById: id => id === 'historyBar' ? bar : id === 'stepHistory' ? step : {} };
+    const localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+    const esc = s => String(s ?? '').replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+    const reloads = [];
+    const sessionStorage = { getItem: () => null, setItem: (k, v) => store.set('session:' + k, v), removeItem: () => {} };
+    const api = new Function('document', 'localStorage', 'sessionStorage', 'setupPost', 'say', 'esc', 'fetch', 'setTimeout', 'location',
+      script + 'return { set: s => { historyState = s; }, renderHistory, runImport };')(
+      document, localStorage, sessionStorage, async (path, body) => { posted.push(path); return post(); }, () => {}, esc, async () => null,
+      fn => fn(), { reload: () => reloads.push(1) });
+    api.set(state);
+    api.renderHistory();
+    return { bar, step, store, posted, api, reloads };
+  };
+  const ui = make({ available: true, pending: 12, sessions: 1 }, async () => ({ ok: true, data: { available: true, imported: 12, pending: 0 } }));
+  assert.equal(ui.bar.hidden, false);
+  assert.match(ui.bar.innerHTML, /装续忆之前，已经在 QQ 上跟她聊过 12 句/);
+  assert.match(ui.step.innerHTML, /还有 12 句没导入/);
+  assert.match(ui.step.innerHTML, /\/new 换掉的旧对话.*导不了/);              // 说清楚导不了的那部分
+  await ui.bar.listeners['data-import']();
+  assert.deepEqual(ui.posted, ['setup/history']);
+  assert.match(ui.bar.innerHTML, /导入好了，12 句都记下了/);
+  assert.equal(ui.reloads.length, 1);                                       // 重新打开页面，好友和日记才看得到
+  assert.equal(ui.store.get('session:xuyi-history-done'), '12');           // 刷新后接着说「导入好了」
+  assert.match(ui.step.innerHTML, /都已经在档案里了/);
+  ui.bar.listeners['data-later']();
+  ui.api.renderHistory();
+  assert.equal(ui.bar.hidden, true);                                          // 知道了：不再显示
+  // 先不导：这一批不再弹，设置页里照样能导。
+  const later = make({ available: true, pending: 5, sessions: 1 }, async () => ({ ok: true, data: {} }));
+  later.bar.listeners['data-later']();
+  later.api.renderHistory();
+  assert.equal(later.bar.hidden, true);
+  assert.match(later.step.innerHTML, /data-import/);
+  // 没有要导入的、或 DSH 读不到对话：不打扰。
+  const none = make({ available: true, pending: 0, sessions: 1 }, async () => ({}));
+  assert.equal(none.bar.hidden, true);
+  assert.equal(make({ available: false, pending: 0, sessions: 0 }, async () => ({})).step.hidden, true);
+  // 导入失败：说出来，能再试。
+  const bad = make({ available: true, pending: 3, sessions: 1 }, async () => ({ ok: false, data: { error: '读不到 DSH 的对话记录' } }));
+  await bad.bar.listeners['data-import']();
+  assert.match(bad.bar.className, /bad/);
+  assert.match(bad.bar.innerHTML, /读不到 DSH 的对话记录.*再试/);
+  assert.equal(bad.reloads.length, 0);
 });

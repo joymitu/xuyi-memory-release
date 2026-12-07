@@ -392,6 +392,7 @@ details.raw[open] summary::before { content: "▾ "; }
   <div class="stats" id="stats"></div>
 </header>
 <div class="update-bar" id="updateBar" role="status" hidden></div>
+<div class="update-bar" id="historyBar" role="status" hidden></div>
 <main class="diary" id="diaryView">
   <aside class="spine" id="spine"></aside>
   <div class="desk">
@@ -413,6 +414,7 @@ details.raw[open] summary::before { content: "▾ "; }
     <section class="step" id="stepPersona"></section>
     <section class="step" id="stepDiary"></section>
     <section class="step" id="stepAgain"></section>
+    <section class="step" id="stepHistory" hidden></section>
     <section class="step" id="stepVersion" hidden></section>
   </div>
 </main>
@@ -1049,6 +1051,82 @@ async function initUpdate() {
   }, 10 * 60 * 1000);
 }
 
+// ---- 装续忆之前的聊天：提示导入（数和导入都由 /xuyi/setup/history 做） ----
+// 续忆装上以后才开始记，之前在 QQ 上聊的话她不记得。QQ 插件眼下用着的对话里还留着那些话，能导进来。
+let historyState = null, importing = false;
+const loadHistory = () => fetch('setup/history', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).catch(() => null);
+const historyLater = h => { try { return localStorage.getItem('xuyi-history-later') === String(h.pending); } catch { return false; } };
+
+function renderHistory() {
+  const bar = document.getElementById('historyBar');
+  const h = historyState;
+  const show = Boolean(h) && (importing || h.done !== undefined || h.error || (h.pending > 0 && !historyLater(h)));
+  bar.hidden = !show;
+  if (show) {
+    bar.className = 'update-bar' + (h.error ? ' bad' : h.done !== undefined ? ' ok' : '');
+    const line = importing ? `正在导入 ${h.pending} 句……`
+      : h.error ? esc(h.error)
+      : h.done !== undefined ? (h.done ? `导入好了，${h.done} 句都记下了，以后聊起这些她都想得起来。` : '这些话本来就都在档案里了。')
+      : `你装续忆之前，已经在 QQ 上跟她聊过 ${h.pending} 句，这些她还不记得。<small>导入以后就都记得了，只在你电脑上。</small>`;
+    const actions = importing ? ''
+      : h.error ? '<button class="btn ghost" data-import>再试一次</button>'
+      : h.done !== undefined ? '<button class="x" data-later title="知道了">×</button>'
+      : '<button class="btn" data-import>导入</button><button class="x" data-later title="先不">×</button>';
+    bar.innerHTML = `<p>${line}</p>${actions}`;
+    bar.querySelector('[data-import]')?.addEventListener('click', runImport);
+    bar.querySelector('[data-later]')?.addEventListener('click', () => {
+      if (h.done === undefined) { try { localStorage.setItem('xuyi-history-later', String(h.pending)); } catch {} }
+      else historyState = { ...h, done: undefined };
+      bar.hidden = true;
+    });
+  }
+  renderHistoryStep();
+}
+
+// 设置页里一直有这一节：点掉提示条以后还能在这里导入。
+function renderHistoryStep() {
+  const box = document.getElementById('stepHistory');
+  const h = historyState;
+  box.hidden = !h || !h.available;
+  if (box.hidden) return;
+  const line = importing ? `正在导入 ${h.pending} 句……`
+    : h.pending > 0 ? `装续忆之前聊的话，还有 ${h.pending} 句没导入。`
+    : '装续忆之前聊的话，都已经在档案里了。';
+  box.innerHTML = `<h3>装续忆之前的聊天</h3><p>${line}</p>`
+    + '<p><small>只能导入每个好友、每个群眼下这个对话里的话。发过 /new 换掉的旧对话，QQ 插件没留下是跟谁聊的，导不了。</small></p>'
+    + (h.pending > 0 && !importing ? '<button class="btn ghost" data-import>导入这些聊天</button>' : '')
+    + '<div class="say" role="status" id="sayHistory"></div>';
+  box.querySelector('[data-import]')?.addEventListener('click', runImport);
+}
+
+async function runImport() {
+  if (importing || !historyState) return;
+  importing = true;
+  renderHistory();
+  try {
+    const { ok, data } = await setupPost('setup/history', {});
+    historyState = ok && data.available !== undefined ? { ...data, done: data.imported }
+      : { ...historyState, error: (data.error ? data.error + '。' : '') + '没导入成功，聊天记录还在原处，可以再试一次。' };
+  } finally {
+    importing = false;
+    renderHistory();
+    if (historyState.done !== undefined) say('sayHistory', historyState.done ? `已导入 ${historyState.done} 句。` : '');
+    // 导进来的聊天要重新打开一次页面，好友列表、日记和记忆才看得到；「导入好了」这句刷新后接着显示。
+    if (historyState.done > 0) {
+      try { sessionStorage.setItem('xuyi-history-done', String(historyState.done)); } catch {}
+      setTimeout(() => location.reload(), 2500);
+    }
+  }
+}
+
+async function initHistory() {
+  historyState = await loadHistory();
+  let done = null;
+  try { done = sessionStorage.getItem('xuyi-history-done'); sessionStorage.removeItem('xuyi-history-done'); } catch {}
+  if (historyState && Number(done) > 0) historyState = { ...historyState, done: Number(done) };
+  renderHistory();
+}
+
 // ---- 引导：从装好续忆那一刻开始，一步一屏，做完自动往下走 ----
 const WIZ_STEPS = ['qq', 'scan', 'persona', 'hello', 'done'];
 const flag = (key, value) => { try { if (value === undefined) return sessionStorage.getItem(key); sessionStorage.setItem(key, value); } catch { return null; } };
@@ -1283,6 +1361,7 @@ async function initSetup() {
   if (!setupState) return;
   document.getElementById('tabSettings').hidden = false;
   initUpdate();
+  initHistory();
   document.getElementById('setupClose').onclick = dismissWizard;
   const step = wizardStep();
   if (step !== 'done' && flag('xuyi-wizard-later') !== step) openWizard();

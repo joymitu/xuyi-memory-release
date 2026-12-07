@@ -16,6 +16,7 @@ def main():
     commands=parser.add_subparsers(dest='command',required=True)
     commands.add_parser('init',help='初始化档案')
     ingest=commands.add_parser('ingest',help='原子导入JSON消息列表');ingest.add_argument('file')
+    known=commands.add_parser('known',help='数一数给出的 [范围, 消息ID] 里有几条已在档案里（含用户删掉的）');known.add_argument('file')
     export=commands.add_parser('export',help='导出单一范围');export.add_argument('scope');export.add_argument('file')
     restore=commands.add_parser('restore',help='校验并恢复');restore.add_argument('file')
     recall=commands.add_parser('recall',help='有来源、有预算地回忆')
@@ -132,6 +133,16 @@ def main():
                 except Exception as exc:
                     print(f'提示：日记请求未写出：{type(exc).__name__}: {exc}',file=sys.stderr)
                 result=results
+            elif args.command=='known':
+                # 装续忆之前的聊天还剩多少没入档：只数不写。用户删掉的也算「已处理」，不再提示导入。
+                pairs=json.loads(sys.stdin.read() if args.file == '-' else Path(args.file).read_text(encoding="utf-8"))
+                present=0
+                for scope,event_id in pairs:
+                    if store.db.execute("SELECT 1 FROM events WHERE scope=? AND event_id=? UNION ALL "
+                                        "SELECT 1 FROM tombstones WHERE scope=? AND event_id=? LIMIT 1",
+                                        (scope,event_id,scope,event_id)).fetchone():
+                        present+=1
+                result={'total':len(pairs),'known':present}
             elif args.command=='export':
                 bundle=store.export_bundle(args.scope);Path(args.file).write_text(json.dumps(bundle,ensure_ascii=False,indent=2), encoding="utf-8");result={'状态':'已导出','文件':args.file}
             elif args.command=='restore':result=store.restore(json.loads(Path(args.file).read_text(encoding="utf-8")))

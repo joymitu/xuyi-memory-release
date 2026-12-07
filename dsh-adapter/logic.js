@@ -124,15 +124,20 @@ export function resolveScope(file, sessionId) {
     if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return null;
     const matches = Object.entries(mapping).filter(([, id]) => id === sessionId);
     if (matches.length !== 1) return null;
-    const key = matches[0][0];
-    const group = GROUP_KEY.exec(key);
-    const kind = group ? 'group' : PEER.test(key) ? 'c2c' : null;
-    if (!kind) return null;
-    return { kind, hash: createHash('sha256').update(key).digest('hex'),
-             id: group ? group[1] : key.split(':').pop() };
+    return scopeOfKey(matches[0][0]);
   } catch {
     return null;
   }
+}
+
+// QQ 插件的会话 key（qqbot:<appId>:c2c|group:<id>）→ {kind, hash, id}；认不出的给 null。
+export function scopeOfKey(key) {
+  if (typeof key !== 'string') return null;
+  const group = GROUP_KEY.exec(key);
+  const kind = group ? 'group' : PEER.test(key) ? 'c2c' : null;
+  if (!kind) return null;
+  return { kind, hash: createHash('sha256').update(key).digest('hex'),
+           id: group ? group[1] : key.split(':').pop() };
 }
 
 // 群消息在宿主里是一整段文本：历史每行 "[显示名 (成员OpenID)] 内容"，最后是当前消息。
@@ -1111,7 +1116,107 @@ export function createLengthTracker({ file, now = Date.now, tokens = autoNewToke
   return { observe, shouldStartFresh, get: id => load().get(id) };
 }
 
-export function createBoardRoute(getBoard, setup = null, updater = null) {
+// ---- 装续忆之前的聊天 ----
+// 续忆只在装上以后才开始存，之前在 QQ 上聊过的话不在档案里。QQ 插件登记着每个好友、每个群眼下用的那个对话，
+// 对话文件里有装续忆之前的全部消息：读出来按平时同样的格式生成入档行（消息 ID 一样，入档自动去重），
+// 再问档案里已经有几条，剩下的就是「还没导入的」。已经被 /new 换掉的旧对话，QQ 插件没留下是哪个好友的，导不了。
+export const historyBatch = 400;
+const historyCacheMs = 60 * 1000;
+
+export function historyRows(scope, sessionId, events) {
+  const rows = [];
+  for (const event of events ?? []) {
+    if (scope.kind === 'group') rows.push(...archiveGroupEvents(scope.hash, sessionId, event));
+    else { const row = archiveEvent(scope.hash, sessionId, event); if (row) rows.push(row); }
+  }
+  return rows;
+}
+
+export async function readSessionEvents(persistence, sessionId, signal) {
+  if (typeof persistence?.open !== 'function') return null;
+  let handle;
+  try { handle = await persistence.open(sessionId, 'read', { signal }); }
+  catch { return null; }   // 对话文件不在了（被删了、或从没写过盘）
+  try { return (await handle.read(0, Number.MAX_SAFE_INTEGER, { signal }))?.events ?? []; }
+  finally { try { await handle.close(); } catch { /* 只读句柄，关不上也不影响 */ } }
+}
+
+export function createHistory({ prefsFile, getPersistence, core, serial = run => run(), now = Date.now, signal } = {}) {
+  let cached = null;
+  let running = null;
+
+  async function collect(onlySession = null) {
+    const persistence = getPersistence?.();
+    if (typeof persistence?.open !== 'function') return null;
+    const mapping = readJson(prefsFile)?.sessionIds;
+    if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return { rows: [], sessions: 0 };
+    const rows = [];
+    let sessions = 0;
+    for (const [key, sessionId] of Object.entries(mapping)) {
+      if (typeof sessionId !== 'string' || !sessionId || (onlySession && sessionId !== onlySession)) continue;
+      const scope = scopeOfKey(key);
+      if (!scope) continue;
+      const events = await readSessionEvents(persistence, sessionId, signal);
+      if (!events) continue;
+      const found = historyRows(scope, sessionId, events);
+      if (found.length) { sessions++; rows.push(...found); }
+    }
+    return { rows, sessions };
+  }
+
+  // 还有多少句没导入。一分钟内复用上次的结果：页面每次打开都会问。
+  async function scan({ force = false } = {}) {
+    if (!force && cached && now() - cached.checkedAt < historyCacheMs) return cached;
+    const found = await collect();
+    if (!found) return { available: false, pending: 0, sessions: 0 };
+    const { known } = found.rows.length
+      ? await core(['known', '-'], JSON.stringify(found.rows.map(row => [row.scope, row.event_id])))
+      : { known: 0 };
+    cached = { available: true, pending: Math.max(0, found.rows.length - known), total: found.rows.length,
+               sessions: found.sessions, checkedAt: now() };
+    return cached;
+  }
+
+  async function ingest(rows) {
+    let inserted = 0;
+    for (let i = 0; i < rows.length; i += historyBatch) {
+      if (signal?.aborted) throw new Error('续忆已停用');
+      const result = await serial(() => core(['ingest', '-'], JSON.stringify(rows.slice(i, i + historyBatch))));
+      if (!Array.isArray(result)) throw new Error('入档没有返回结果');
+      inserted += result.filter(status => status === 'inserted').length;
+    }
+    return inserted;
+  }
+
+  // 全部导入：入档按消息 ID 去重，已经在的不会重复，用户删掉的也不会被补回来。
+  function importAll() {
+    running ??= (async () => {
+      try {
+        const found = await collect();
+        if (!found) throw new Error('读不到 DSH 的对话记录');
+        const imported = await ingest(found.rows);
+        cached = null;
+        return { imported, ...(await scan({ force: true })) };
+      } finally { running = null; }
+    })();
+    return running;
+  }
+
+  // 自动换对话之前：把这一个对话里还没入档的补进去。补不进去就抛错，调用方不换。
+  async function settle(sessionId) {
+    const found = await collect(sessionId);
+    if (!found) throw new Error('读不到 DSH 的对话记录');
+    if (!found.rows.length) return 0;
+    const { known } = await core(['known', '-'], JSON.stringify(found.rows.map(row => [row.scope, row.event_id])));
+    if (known >= found.rows.length) return 0;
+    cached = null;
+    return ingest(found.rows);
+  }
+
+  return { scan, importAll, settle, collect };
+}
+
+export function createBoardRoute(getBoard, setup = null, updater = null, history = null) {
   let lastManualCheck = 0;
   return async (req, res) => {
     const reply = (status, body, type = 'text/plain; charset=utf-8', extra = {}) => {
@@ -1139,6 +1244,17 @@ export function createBoardRoute(getBoard, setup = null, updater = null) {
         if (req.headers['x-xuyi-setup'] !== '1') return reply(403, '缺少引导请求头');
         if (!/^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type'] ?? ''))) return reply(415, '要 JSON');
         return json(200, await updater.update());
+      } catch (error) {
+        return json(500, { error: String(error?.message ?? error).split(/\r?\n/)[0].slice(0, 300) });
+      }
+    }
+    if (history && rest === '/setup/history') {
+      try {
+        if (req.method === 'GET') return json(200, await history.scan());
+        if (req.method !== 'POST') return reply(405, '只收 GET、POST', undefined, { Allow: 'GET, POST' });
+        if (req.headers['x-xuyi-setup'] !== '1') return reply(403, '缺少引导请求头');
+        if (!/^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type'] ?? ''))) return reply(415, '要 JSON');
+        return json(200, await history.importAll());
       } catch (error) {
         return json(500, { error: String(error?.message ?? error).split(/\r?\n/)[0].slice(0, 300) });
       }
@@ -1221,7 +1337,12 @@ export function create(ctx, config = {}, host) {
     shared: state ? (state.update ??= {}) : {},
     bootShell: state?.bootShell ?? null,
   });
-  const route = board ? createBoardRoute(board.get, setup, updater) : null;
+  // 入档要排在平时的写入后面（同一个档案只让一个进程写），跟 onSessionEvent 共用 state.pending 这条队。
+  const serial = job => { const run = state.pending.then(job); state.pending = run.catch(() => {}); return run; };
+  const history = createHistory({ prefsFile: prefs, signal: lifetime.signal, serial,
+    getPersistence: () => { try { return ctx.get?.('sessionPersistence'); } catch { return undefined; } },
+    core: (args, input) => callCore(runtime, dbPath, args, input, lifetime.signal) });
+  const route = board ? createBoardRoute(board.get, setup, updater, history) : null;
   const lengths = config.autoNew === false ? null : createLengthTracker({
     file: join(dirname(dbPath), 'session-length.json'),
     tokens: Number.isFinite(config.autoNewTokens) && config.autoNewTokens > 0 ? config.autoNewTokens : autoNewTokens,
@@ -1447,7 +1568,18 @@ export function create(ctx, config = {}, host) {
   }
 
   // 外壳的 rotate.js 在 QQ 好友来消息、眼下没有活着的对话时问这一句。
-  const shouldStartFresh = info => lifetime.signal.aborted ? false : Boolean(lengths?.shouldStartFresh(info));
+  // 换之前先把旧对话里还没入档的（多半是装续忆之前聊的）补进档案：换了以后那段话就再也不会发给模型了，
+  // 档案里没有的话她就真忘了。补不进去就这次不换，下次再来再试。
+  async function shouldStartFresh(info) {
+    if (lifetime.signal.aborted || !lengths?.shouldStartFresh(info)) return false;
+    try {
+      await history.settle(info.sessionId);
+      return !lifetime.signal.aborted;
+    } catch (error) {
+      warn(`续忆没能先把旧对话补进档案，这次不换新对话：${String(error?.message ?? error).slice(0, 200)}`);
+      return false;
+    }
+  }
 
   return { start, dispose, handleRoute, onSessionEvent, shouldStartFresh, bubbleText, bubblePreStep,
     recallText, recallPreStep, isPrivatePeer, toolExecute, tickClock };

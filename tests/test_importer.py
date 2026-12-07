@@ -64,3 +64,21 @@ class ImporterTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class KnownCommandTests(unittest.TestCase):
+    """装续忆之前的聊天还剩多少没入档：known 只数不写，用户删掉的也算已处理。"""
+
+    def test_counts_archived_and_forgotten_but_writes_nothing(self):
+        import json, subprocess, sys, tempfile, os
+        with tempfile.TemporaryDirectory() as folder:
+            db = os.path.join(folder, 'a.sqlite')
+            with Store(db) as store:
+                store.add_many([event('dsh:s:1', '我叫小渔。'), event('dsh:s:2', '周六见。')])
+                store.forget(SCOPE, 'dsh:s:2')
+            pairs = [[SCOPE, 'dsh:s:1'], [SCOPE, 'dsh:s:2'], [SCOPE, 'dsh:s:3'], ['qq:c2c:' + 'b' * 64, 'dsh:s:1']]
+            out = subprocess.run([sys.executable, '-m', 'xuyi', '--db', db, 'known', '-'], input=json.dumps(pairs),
+                                 capture_output=True, text=True, encoding='utf-8', check=True)
+            self.assertEqual(json.loads(out.stdout), {'total': 4, 'known': 2})
+            with Store(db) as store:
+                self.assertIsNone(store.get(SCOPE, 'dsh:s:3'))
