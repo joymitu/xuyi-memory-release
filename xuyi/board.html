@@ -364,6 +364,16 @@ details.raw[open] summary::before { content: "▾ "; }
 /* ---- 设置页 ---- */
 .settings { max-width: 760px; margin: 0 auto; padding: 18px 20px 70px; }
 .settings .setup-card { width: 100%; }
+
+/* ---- 有新版时的提示条（只在 DSH 里，由 /xuyi/setup/update 提供状态） ---- */
+.update-bar { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; margin: 8px 32px 0; padding: 10px 14px;
+  border-radius: 12px; background: var(--card); border: 1px solid var(--card-line); box-shadow: var(--shadow); font-size: 14px; }
+.update-bar p { margin: 0; flex: 1 1 260px; color: var(--ink); line-height: 1.6; }
+.update-bar p small { color: var(--ink-2); font-size: 13px; }
+.update-bar.ok p { color: #3f8f5a; }
+.update-bar.bad p { color: #b0413e; }
+.update-bar .x { border: 0; background: none; color: var(--ink-3); font-size: 18px; cursor: pointer; padding: 0 4px; }
+@media (max-width: 760px) { .update-bar { margin: 8px 16px 0; } }
 </style>
 </head>
 <body>
@@ -381,6 +391,7 @@ details.raw[open] summary::before { content: "▾ "; }
   </div>
   <div class="stats" id="stats"></div>
 </header>
+<div class="update-bar" id="updateBar" role="status" hidden></div>
 <main class="diary" id="diaryView">
   <aside class="spine" id="spine"></aside>
   <div class="desk">
@@ -402,6 +413,7 @@ details.raw[open] summary::before { content: "▾ "; }
     <section class="step" id="stepPersona"></section>
     <section class="step" id="stepDiary"></section>
     <section class="step" id="stepAgain"></section>
+    <section class="step" id="stepVersion" hidden></section>
   </div>
 </main>
 <div class="setup" id="setup" hidden>
@@ -923,6 +935,7 @@ function renderSettings() {
   again.innerHTML = '<h3>重新走一遍引导</h3><p>换了机器人、换了电脑，或者想从头看一遍。</p>'
     + '<button class="btn ghost">打开引导</button>';
   again.querySelector('button').onclick = () => openWizard(true);
+  renderVersion();
 }
 
 async function refreshSetup() {
@@ -930,6 +943,110 @@ async function refreshSetup() {
   if (state && !state.error) setupState = state;
   if (bind?.phase) scanAcknowledged = false;
   bindState = bind;
+}
+
+// ---- 有新版时提示、点一下更新（查和装都由 DSH 的插件管理来做） ----
+let updateState = null, updating = false;
+const loadUpdate = (check = false) => fetch('setup/update' + (check ? '?check=1' : ''), { cache: 'no-store' })
+  .then(r => r.ok ? r.json() : null).catch(() => null);
+const laterKey = u => (u.status === 'done' ? 'done:' : '') + u.latest;
+const putOff = u => { try { return sessionStorage.getItem('xuyi-update-later') === laterKey(u); } catch { return false; } };
+
+function updateLine(u) {
+  if (u.status === 'available') return `续忆有新版本 ${esc(u.latest)} <small>（现在是 ${esc(u.current)}）</small>`;
+  if (u.status === 'updating') return `正在更新到 ${esc(u.latest)}……一般一两分钟，别关 DSH。`;
+  if (u.status === 'done') return u.restart
+    ? `已更新到 ${esc(u.latest)}。退出 DSH（托盘里也退出）再打开，就完全换成新版。`
+    : `已更新到 ${esc(u.latest)}，已经生效。`;
+  if (u.status === 'failed') return esc(u.message || '没更新成功，续忆还是原来的版本。');
+  return '';
+}
+
+function renderUpdate() {
+  const bar = document.getElementById('updateBar');
+  const u = updateState;
+  const show = Boolean(u) && (u.status === 'updating' || u.status === 'failed'
+    || ((u.status === 'available' || u.status === 'done') && !putOff(u)));
+  bar.hidden = !show;
+  if (show) {
+    bar.className = 'update-bar' + (u.status === 'done' ? ' ok' : u.status === 'failed' ? ' bad' : '');
+    const actions = u.status === 'available' ? '<button class="btn" data-update>更新</button><button class="x" data-later title="这次先不">×</button>'
+      : u.status === 'failed' ? '<button class="btn ghost" data-update>再试一次</button>'
+      : u.status === 'done' ? '<button class="x" data-later title="知道了">×</button>' : '';
+    bar.innerHTML = `<p>${updateLine(u)}</p>${actions}`;
+    bar.querySelector('[data-update]')?.addEventListener('click', runUpdate);
+    bar.querySelector('[data-later]')?.addEventListener('click', () => {
+      try { sessionStorage.setItem('xuyi-update-later', laterKey(u)); } catch {}
+      bar.hidden = true;
+    });
+  }
+  renderVersion();
+}
+
+// 设置页里的「版本」：现在是哪一版、能不能自动更新、手动查一下。
+function renderVersion() {
+  const box = document.getElementById('stepVersion');
+  const u = updateState;
+  box.hidden = !u;
+  if (!u) return;
+  const line = u.status === 'manual' ? esc(u.message)
+    : u.status === 'idle' ? (u.checkedAt ? '已经是最新版。' : '')
+    : u.status === 'available' ? `有新版本 ${esc(u.latest)}，点页面上方的「更新」就行。` : updateLine(u);
+  box.innerHTML = `<h3>版本</h3><p>现在是 ${esc(u.current || '未知')}。${line}</p>`
+    + (u.status === 'manual' || u.status === 'updating' ? '' : '<button class="btn ghost" data-check>检查更新</button>')
+    + '<div class="say" role="status" id="sayVersion"></div>';
+  box.querySelector('[data-check]')?.addEventListener('click', async () => {
+    say('sayVersion', '正在检查……');
+    const next = await loadUpdate(true);
+    if (!next) { say('sayVersion', '这会儿查不到，稍后再试。', true); return; }
+    updateState = next;
+    try { sessionStorage.removeItem('xuyi-update-later'); } catch {}
+    renderUpdate();
+    say('sayVersion', next.status === 'available' ? `有新版本 ${next.latest}。` : next.status === 'idle' ? '已经是最新版。' : '');
+  });
+}
+
+async function runUpdate() {
+  if (updating || !updateState) return;
+  updating = true;
+  const before = { ...updateState };
+  updateState = { ...before, status: 'updating' };
+  renderUpdate();
+  try {
+    const { ok, data } = await setupPost('setup/update', {});
+    if (ok && data.status) { updateState = data; return; }
+    // DSH 能热替换插件时，更新途中续忆会被停下再装回，这一下的回复可能收不到：改成看状态。
+    const deadline = Date.now() + 5 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise(done => setTimeout(done, 3000));
+      const now = await loadUpdate();
+      if (!now) continue;
+      if (now.status === 'done' || now.status === 'failed') { updateState = now; return; }
+      if (now.current && now.current !== before.current) {
+        updateState = { ...now, status: 'done', latest: now.current, restart: false };
+        return;
+      }
+    }
+    updateState = { ...before, status: 'failed', message: '不确定更新好了没有。到 DSH 的「插件」页看一眼续忆的版本号。' };
+  } finally {
+    updating = false;
+    renderUpdate();
+    // 不用重启时，重新打开一次页面，用上新版的页面。
+    if (updateState?.status === 'done' && !updateState.restart && updateState.current !== before.current) {
+      setTimeout(() => location.reload(), 1500);
+    }
+  }
+}
+
+async function initUpdate() {
+  updateState = await loadUpdate();
+  renderUpdate();
+  // 页面一直开着时，隔一阵看一眼（后台每几个小时查一次新版本）。
+  setInterval(async () => {
+    if (updating) return;
+    const next = await loadUpdate();
+    if (next) { updateState = next; renderUpdate(); }
+  }, 10 * 60 * 1000);
 }
 
 // ---- 引导：从装好续忆那一刻开始，一步一屏，做完自动往下走 ----
@@ -1165,6 +1282,7 @@ async function initSetup() {
   await refreshSetup();
   if (!setupState) return;
   document.getElementById('tabSettings').hidden = false;
+  initUpdate();
   document.getElementById('setupClose').onclick = dismissWizard;
   const step = wizardStep();
   if (step !== 'done' && flag('xuyi-wizard-later') !== step) openWizard();

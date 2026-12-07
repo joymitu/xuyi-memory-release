@@ -1537,6 +1537,245 @@ test('setup route: reads state, applies a persona and installs QQ only on an exp
   assert.match(res.body.toString('utf8'), /补丁格式异常/);
 });
 
+// ---- 有新版时提示、点一下更新 ----
+
+const DAY = 24 * 3600 * 1000;
+const NOW = Date.parse('2026-12-10T12:00:00Z');
+const ago = ms => new Date(NOW - ms).toISOString();
+
+test('update: only offers a stable, compatible bundle version published at least a day ago', async () => {
+  const { pickUpdate } = await import('./index.js');
+  const base = { tags: [], prerelease: false, bundle: true };
+  assert.equal(pickUpdate([
+    { ...base, version: '1.0.9', publishedAt: ago(2 * 3600 * 1000) },        // 太新：pnpm 会退回上一版
+    { ...base, version: '1.0.8-beta.1', prerelease: true, publishedAt: ago(3 * DAY) },
+    { ...base, version: '1.0.7', deprecated: '有问题，别装', publishedAt: ago(3 * DAY) },
+    { ...base, version: '1.0.6', incompatible: { name: 'dsh-xuyi-memory' }, publishedAt: ago(3 * DAY) },
+    { ...base, version: '1.0.5', bundle: false, publishedAt: ago(3 * DAY) },
+    { ...base, version: '1.0.4', publishedAt: ago(2 * DAY) },
+  ], NOW), '1.0.4');
+  assert.equal(pickUpdate([{ ...base, version: '1.0.9', publishedAt: ago(1000) }], NOW), null);
+  assert.equal(pickUpdate([{ ...base, version: '1.0.9', publishedAt: ago(1000) }], NOW, 0), '1.0.9');
+  // 没有发布时间就交给 DSH 判断；空列表、坏数据不出错。
+  assert.equal(pickUpdate([{ ...base, version: '1.1.0' }], NOW), '1.1.0');
+  assert.equal(pickUpdate(undefined, NOW), null);
+  assert.equal(pickUpdate([null, { version: 3 }], NOW), null);
+});
+
+function fakeUpdateHost({ versions = [], listed = null, outcome = { result: { application: 'applied' } } } = {}) {
+  const calls = [];
+  return {
+    calls,
+    listVersions: async name => { calls.push(['list', name]); return listed ?? { status: 'listed', installed: '1.0.4', versions }; },
+    updateBundle: async (name, version) => { calls.push(['update', name, version]); return typeof outcome === 'function' ? outcome() : outcome; },
+  };
+}
+
+test('update: checks through the host plugin manager and installs the exact version it offered', async () => {
+  const { createUpdater } = await import('./index.js');
+  const host = fakeUpdateHost({ versions: [{ version: '1.0.5', publishedAt: ago(2 * DAY), bundle: true, tags: ['latest'], prerelease: false }] });
+  const updater = createUpdater({ getPluginManager: () => host, current: () => '1.0.4', now: () => NOW });
+  assert.equal(updater.get().status, 'idle');
+  const checked = await updater.check();
+  assert.equal(checked.status, 'available');
+  assert.equal(checked.latest, '1.0.5');
+  assert.equal(checked.current, '1.0.4');
+  assert.deepEqual(host.calls[0], ['list', 'dsh-xuyi-memory']);
+  const done = await updater.update();
+  assert.deepEqual(host.calls.at(-1), ['update', 'dsh-xuyi-memory', '1.0.5']);
+  assert.equal(done.status, 'done');
+  assert.equal(done.restart, false);
+  // 更新完以后不再查、不再装第二次。
+  await updater.check();
+  await updater.update();
+  assert.equal(host.calls.length, 2);
+});
+
+test('update: nothing newer, a hand-installed copy, an old DSH and a network failure each say so without breaking', async () => {
+  const { createUpdater } = await import('./index.js');
+  let updater = createUpdater({ getPluginManager: () => fakeUpdateHost(), current: () => '1.0.5', now: () => NOW });
+  assert.equal((await updater.check()).status, 'idle');
+  assert.equal((await updater.update()).status, 'idle');
+
+  updater = createUpdater({ getPluginManager: () => fakeUpdateHost({ listed: { status: 'refused', problem: 'not-updatable', reason: 'file spec', attempts: [] } }),
+    now: () => NOW });
+  let view = await updater.check();
+  assert.equal(view.status, 'manual');
+  assert.match(view.message, /手动装/);
+
+  updater = createUpdater({ getPluginManager: () => ({ listBundles: async () => [] }), now: () => NOW });
+  view = await updater.check();
+  assert.equal(view.status, 'manual');
+  assert.match(view.message, /不能自动更新/);
+
+  updater = createUpdater({ getPluginManager: () => { throw new Error('no service'); }, now: () => NOW });
+  assert.equal((await updater.check()).status, 'manual');
+
+  // 没网：不提示、不报错；之前已经查到的新版还留着。
+  const shared = {};
+  let online = true;
+  const host = {
+    listVersions: async () => online ? { status: 'listed', versions: [{ version: '1.0.5', publishedAt: ago(2 * DAY), bundle: true }] }
+      : { status: 'refused', problem: 'network', reason: 'ETIMEDOUT', attempts: [] },
+    updateBundle: async () => ({ result: { application: 'applied' } }),
+  };
+  updater = createUpdater({ getPluginManager: () => host, shared, now: () => NOW });
+  assert.equal((await updater.check()).status, 'available');
+  online = false;
+  assert.equal((await updater.check()).status, 'available');
+  const quiet = createUpdater({ getPluginManager: () => host, shared: {}, now: () => NOW });
+  assert.equal((await quiet.check()).status, 'idle');
+  host.listVersions = async () => { throw new Error('boom'); };
+  assert.equal((await quiet.check()).status, 'idle');
+});
+
+test('update: says whether a restart is needed: only when the shell changed or the package moved', async () => {
+  const { createUpdater } = await import('./index.js');
+  const offered = [{ version: '1.0.5', publishedAt: ago(2 * DAY), bundle: true }];
+  const run = async (result, shell) => {
+    const host = fakeUpdateHost({ versions: offered, outcome: { from: '1.0.4', to: '1.0.5', step: 'install', result } });
+    const updater = createUpdater({ getPluginManager: () => host, bootShell: 'boot',
+      shellNow: typeof shell === 'function' ? shell : () => shell, now: () => NOW });
+    await updater.check();
+    return updater.update();
+  };
+  // DSH 有热替换：它自己重载了插件。
+  assert.equal((await run({ application: 'applied', changed: true }, 'other')).restart, false);
+  // 没有热替换：只换了行为文件，下一个事件就生效；外壳变了要重启；包挪了地方要重启。
+  assert.equal((await run({ application: 'restart-required', restartReason: 'no-hmr' }, 'boot')).restart, false);
+  assert.equal((await run({ application: 'restart-required', restartReason: 'no-hmr' }, 'other')).restart, true);
+  assert.equal((await run({ application: 'restart-required', restartReason: 'package-moved' }, 'boot')).restart, true);
+  assert.equal((await run({ application: 'restart-required', restartReason: 'no-hmr' }, () => { throw new Error(); })).restart, true);
+});
+
+test('update: a failed update keeps the old version, explains why and can be retried', async () => {
+  const { createUpdater } = await import('./index.js');
+  const offered = [{ version: '1.0.5', publishedAt: ago(2 * DAY), bundle: true }];
+  const cases = [
+    [{ application: 'failed', stage: 'install', error: { code: 'incompatible-version' } }, /升级 DSH/],
+    [{ application: 'failed', stage: 'install', packageResult: { kind: 'network', exitCode: 1 } }, /网络不通/],
+    [{ application: 'cancelled', stage: 'install' }, /没更新成功/],
+  ];
+  for (const [result, text] of cases) {
+    const host = fakeUpdateHost({ versions: offered, outcome: { result } });
+    const updater = createUpdater({ getPluginManager: () => host, now: () => NOW });
+    await updater.check();
+    const view = await updater.update();
+    assert.equal(view.status, 'failed');
+    assert.match(view.message, text);
+  }
+  let attempts = 0;
+  const host = fakeUpdateHost({ versions: offered, outcome: () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error('pnpm crashed');
+    return { result: { application: 'applied' } };
+  } });
+  const updater = createUpdater({ getPluginManager: () => host, now: () => NOW });
+  await updater.check();
+  assert.equal((await updater.update()).status, 'failed');
+  assert.equal((await updater.update()).status, 'done');
+});
+
+test('update: one update at a time, and the state survives the behaviour file being swapped', async () => {
+  const { createUpdater } = await import('./index.js');
+  let finish;
+  const host = fakeUpdateHost({ versions: [{ version: '1.0.5', publishedAt: ago(2 * DAY), bundle: true }],
+    outcome: () => new Promise(done => { finish = done; }) });
+  const shared = {};
+  const first = createUpdater({ getPluginManager: () => host, shared, current: () => '1.0.4', now: () => NOW });
+  await first.check();
+  const running = first.update();
+  assert.equal((await first.update()).status, 'updating');
+  // 换了新的行为文件：新实例看到的是同一份状态，不会再装一次，也不会在装的时候去查。
+  const second = createUpdater({ getPluginManager: () => host, shared, current: () => '1.0.5', now: () => NOW });
+  assert.equal(second.get().status, 'updating');
+  assert.equal((await second.update()).status, 'updating');
+  assert.equal((await second.check()).status, 'updating');
+  finish({ result: { application: 'applied' } });
+  await running;
+  const view = second.get();
+  assert.equal(view.status, 'done');
+  assert.equal(view.current, '1.0.5');
+  assert.equal(host.calls.filter(call => call[0] === 'update').length, 1);
+});
+
+test('update: checks a little after start, then every few hours, and stops on dispose', async () => {
+  const { createUpdater } = await import('./index.js');
+  let checks = 0;
+  const host = { listVersions: async () => { checks += 1; return { status: 'listed', versions: [] }; }, updateBundle: async () => ({}) };
+  const shared = {};
+  const updater = createUpdater({ getPluginManager: () => host, shared, firstDelay: 20, interval: 60 });
+  updater.start();
+  await new Promise(done => setTimeout(done, 10));
+  assert.equal(checks, 0);
+  await new Promise(done => setTimeout(done, 170));
+  assert.ok(checks >= 2, `checks=${checks}`);
+  updater.stop();
+  const stoppedAt = checks;
+  await new Promise(done => setTimeout(done, 150));
+  assert.equal(checks, stoppedAt);
+  // 刚查过的话，换了行为文件也不马上再查。
+  const again = createUpdater({ getPluginManager: () => host, shared, firstDelay: 0, interval: 10_000 });
+  again.start();
+  await new Promise(done => setTimeout(done, 40));
+  assert.equal(checks, stoppedAt);
+  again.stop();
+});
+
+test('update: the shell fingerprint ignores the version number but sees shell changes', async t => {
+  const { shellFingerprint, installedVersion } = await import('./index.js');
+  const dir = mkdtempSync(join(tmpdir(), 'xuyi-shell-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const write = (name, text) => writeFileSync(join(dir, name), text);
+  write('package.json', JSON.stringify({ name: 'dsh-xuyi-memory', version: '1.0.4', main: './index.js' }));
+  write('index.js', 'shell');
+  write('logic.js', 'behaviour');
+  const first = shellFingerprint(dir);
+  assert.equal(installedVersion(dir), '1.0.4');
+  write('package.json', JSON.stringify({ name: 'dsh-xuyi-memory', version: '1.0.5', main: './index.js' }));
+  write('logic.js', 'new behaviour');
+  assert.equal(shellFingerprint(dir), first);
+  assert.equal(installedVersion(dir), '1.0.5');
+  write('index.js', 'new shell');
+  assert.notEqual(shellFingerprint(dir), first);
+  write('index.js', 'shell');
+  write('package.json', JSON.stringify({ name: 'dsh-xuyi-memory', version: '1.0.5', main: './other.js' }));
+  assert.notEqual(shellFingerprint(dir), first);
+  assert.equal(installedVersion(join(dir, 'missing')), null);
+});
+
+test('update route: shows the state, checks on request and updates only on an explicit same-origin request', async () => {
+  const { createBoardRoute } = await import('./index.js');
+  const calls = [];
+  const updater = {
+    get: () => { calls.push('get'); return { status: 'available', current: '1.0.4', latest: '1.0.5' }; },
+    check: async () => { calls.push('check'); return { status: 'idle', current: '1.0.4', latest: null }; },
+    update: async () => { calls.push('update'); return { status: 'done', current: '1.0.5', restart: false }; },
+  };
+  const handler = createBoardRoute(async () => { throw new Error('board not needed'); }, null, updater);
+  let res = await hit(handler, '/xuyi/setup/update');
+  assert.equal(res.status, 200);
+  assert.equal(JSON.parse(res.body.toString('utf8')).latest, '1.0.5');
+  res = await hit(handler, '/xuyi/setup/update?check=1');
+  assert.equal(JSON.parse(res.body.toString('utf8')).status, 'idle');
+  // 一分钟内再点「检查更新」只读状态，不重复去查。
+  await hit(handler, '/xuyi/setup/update?check=1');
+  assert.deepEqual(calls, ['get', 'check', 'get']);
+  const before = calls.length;
+  assert.equal((await post(handler, '/xuyi/setup/update', {}, { 'x-xuyi-setup': '' })).status, 403);
+  assert.equal((await post(handler, '/xuyi/setup/update', {}, { 'content-type': 'text/plain' })).status, 415);
+  assert.equal((await post(handler, '/xuyi/setup/update', {}, { host: 'evil.example' })).status, 403);
+  assert.equal((await hit(handler, '/xuyi/setup/update', { method: 'DELETE' })).status, 405);
+  assert.equal(calls.length, before);
+  res = await post(handler, '/xuyi/setup/update', {});
+  assert.equal(res.status, 200);
+  assert.equal(JSON.parse(res.body.toString('utf8')).status, 'done');
+  assert.equal(calls.at(-1), 'update');
+  // 没有更新器（开发模式、关掉了）就是普通的 404。
+  const plain = createBoardRoute(async () => { throw new Error('board not needed'); });
+  assert.equal((await hit(plain, '/xuyi/setup/update')).status, 404);
+});
+
 test('setup: QQ status and install go through the host plugin manager', async t => {
   const { createSetup } = await import('./index.js');
   const folder = mkdtempSync(join(tmpdir(), 'xuyi-setup-'));

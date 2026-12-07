@@ -891,6 +891,144 @@ export function createSetup({ profileDir, getPluginManager, core, prefsPath, pre
   };
 }
 
+// ---- 有新版时提示、点一下更新（用户 12-07：插件的热更新） ----
+// 查和装都交给 DSH 自己的插件管理（listVersions / updateBundle），跟用户在「插件」页里更新是同一条路：
+// 它先核对目标版本（有没有、是不是插件、跟这个 DSH 兼不兼容），装出来的包名或版本不对会自动撤回，
+// 有热替换时就地换新、装坏了把旧版装回去。
+// 装完能不能马上生效：DSH 有热替换时它自己重载插件；没有时文件也已经换好了，行为文件（logic.js）
+// 下一个事件就由外壳换成新版（见 index.js 的 createLogicLoader）；只有外壳本身（index.js、client.js、
+// rhythm.js、cordis.patch.yml、package.json 的声明）变了，才要重启 DSH。
+// 只提示发布满 24 小时的版本：DSH 装包时 pnpm 不装太新的版本，会退回上一版，DSH 发现版本不对就撤回，更新必然失败。
+const SELF_PACKAGE = 'dsh-xuyi-memory';
+export const updateCheckMs = 6 * 3600 * 1000;
+export const releaseSettleMs = 24 * 3600 * 1000;
+const SHELL_FILES = ['index.js', 'client.js', 'rhythm.js', 'cordis.patch.yml'];
+
+export function installedVersion(dir = packageDir) {
+  const version = readJson(join(dir, 'package.json'))?.version;
+  return typeof version === 'string' ? version : null;
+}
+
+// 外壳的指纹：这些文件只在 DSH 启动时加载一次，变了就得重启才生效。package.json 只看版本号以外的部分。
+export function shellFingerprint(dir = packageDir, read = readFileSync) {
+  const hash = createHash('sha256');
+  for (const name of SHELL_FILES) {
+    hash.update(`${name}\0`);
+    try { hash.update(read(join(dir, name))); } catch { hash.update('-'); }
+  }
+  try {
+    const manifest = JSON.parse(read(join(dir, 'package.json'), 'utf8'));
+    delete manifest.version;
+    hash.update(JSON.stringify(manifest));
+  } catch { hash.update('-'); }
+  return hash.digest('hex');
+}
+
+// 从 DSH 列出的新版本（新的在前）里挑能装的：正式版、没废弃、是插件、跟这个 DSH 兼容、发布满一天。
+export function pickUpdate(versions, now = Date.now(), settleMs = releaseSettleMs) {
+  for (const item of Array.isArray(versions) ? versions : []) {
+    if (!item || typeof item.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(item.version)) continue;
+    if (item.prerelease || item.deprecated || item.incompatible || item.bundle === false) continue;
+    const at = Date.parse(item.publishedAt ?? '');
+    if (Number.isFinite(at) && now - at < settleMs) continue;
+    return item.version;
+  }
+  return null;
+}
+
+const updateFailureText = result => {
+  const code = result?.error?.code;
+  const kind = result?.packageResult?.kind;
+  if (code === 'incompatible-version') return '新版要更新的 DeepSeek Harness，先升级 DSH 再更新续忆。';
+  if (kind === 'network' || kind === 'timeout') return '网络不通，没下载下来。稍后再试。';
+  if (kind === 'disk-full') return '磁盘满了，腾点空间再试。';
+  if (code === 'bundle-in-use') return '续忆正在忙，等一会儿再试。';
+  return '没更新成功，续忆还是原来的版本。可以稍后再试，或在 DSH 的「插件」页里更新。';
+};
+
+// 状态放在外壳给的 shared 对象里：行为文件换新后，新实例接着用同一份（正在更新、已更新到哪一版）。
+export function createUpdater({ getPluginManager, shared = {}, current = () => installedVersion(),
+  bootShell = null, shellNow = () => shellFingerprint(), now = Date.now, settleMs = releaseSettleMs,
+  firstDelay = 30 * 1000, interval = updateCheckMs } = {}) {
+  if (!shared.status) Object.assign(shared, { status: 'idle', latest: null, checkedAt: 0 });
+  let timer = null;
+  let stopped = false;
+  const manager = () => { try { return getPluginManager?.(); } catch { return undefined; } };
+  const view = () => ({ current: current(), status: shared.status, latest: shared.latest,
+    ...(shared.message ? { message: shared.message } : {}), ...(shared.status === 'done' ? { restart: Boolean(shared.restart) } : {}),
+    ...(shared.checkedAt ? { checkedAt: new Date(shared.checkedAt).toISOString() } : {}) });
+
+  async function check() {
+    if (shared.status === 'updating' || shared.status === 'done') return view();
+    const host = manager();
+    if (typeof host?.listVersions !== 'function' || typeof host?.updateBundle !== 'function') {
+      Object.assign(shared, { status: 'manual', message: '这个版本的 DeepSeek Harness 不能自动更新插件，请在「插件」页里更新续忆。' });
+      return view();
+    }
+    let listed;
+    try { listed = await host.listVersions(SELF_PACKAGE); } catch { listed = { status: 'refused', problem: 'unknown' }; }
+    if (shared.status === 'updating' || shared.status === 'done') return view();
+    shared.checkedAt = now();
+    if (listed?.status === 'listed') {
+      const latest = pickUpdate(listed.versions, now(), settleMs);
+      Object.assign(shared, { status: latest ? 'available' : 'idle', latest, message: undefined });
+    } else if (listed?.problem === 'not-updatable') {
+      Object.assign(shared, { status: 'manual', latest: null,
+        message: '这里的续忆不是从插件市场装的（比如手动装的安装包），没法自动更新。在「插件」页删掉续忆、再添加 dsh-xuyi-memory 就能换成可以自动更新的。' });
+    } else if (shared.status !== 'available') {
+      // 查不到（没网、镜像不通）：不打扰，下一轮再查。
+      Object.assign(shared, { status: 'idle', message: undefined });
+    }
+    return view();
+  }
+
+  async function update() {
+    if (shared.status === 'updating' || shared.status === 'done') return view();
+    if (shared.status !== 'available' && shared.status !== 'failed') return view();
+    const target = shared.latest;
+    const host = manager();
+    if (!target || typeof host?.updateBundle !== 'function') return view();
+    Object.assign(shared, { status: 'updating', message: undefined });
+    let outcome;
+    try { outcome = await host.updateBundle(SELF_PACKAGE, target); } catch (error) { outcome = { result: { application: 'failed', error: { code: 'operation-error', diagnostic: String(error?.message ?? error) } } }; }
+    const result = outcome?.result;
+    if (result?.application === 'applied') {
+      Object.assign(shared, { status: 'done', version: target, restart: false });
+    } else if (result?.application === 'restart-required' || result?.application === 'overridden') {
+      // 包换到了别的目录（外壳看的还是旧路径），或外壳文件变了：要重启。否则行为文件下一个事件就换新。
+      const moved = result.restartReason === 'package-moved' || result.application === 'overridden';
+      let changed = true;
+      try { changed = moved || !bootShell || shellNow() !== bootShell; } catch { changed = true; }
+      Object.assign(shared, { status: 'done', version: target, restart: changed });
+    } else {
+      Object.assign(shared, { status: 'failed', message: updateFailureText(result) });
+    }
+    return view();
+  }
+
+  function schedule(delay) {
+    if (stopped) return;
+    timer = setTimeout(async () => {
+      try { await check(); } catch { /* 下一轮再查 */ }
+      schedule(interval);
+    }, Math.max(0, delay));
+    timer.unref?.();
+  }
+
+  return {
+    get: view,
+    check,
+    update,
+    start() {
+      stopped = false;
+      // 行为文件换新时不必马上再查一遍：接着上一轮的钟点。
+      const since = shared.checkedAt ? now() - shared.checkedAt : Infinity;
+      schedule(since >= interval ? firstDelay : interval - since);
+    },
+    stop() { stopped = true; clearTimeout(timer); timer = null; },
+  };
+}
+
 const setupWrites = new Set(['/setup/persona', '/setup/forget-own', '/setup/install-qq', '/setup/diary-hour']);
 
 // ---- 到点写日记：DSH 开着时每隔几分钟问一次 Python（xuyi diary-due），该不该写、几点写由它按用户设置判断 ----
@@ -907,7 +1045,8 @@ export function startDiaryClock(run, { firstDelay = 15000, interval = 5 * 60 * 1
   return () => { stopped = true; clearTimeout(timer); };
 }
 
-export function createBoardRoute(getBoard, setup = null) {
+export function createBoardRoute(getBoard, setup = null, updater = null) {
+  let lastManualCheck = 0;
   return async (req, res) => {
     const reply = (status, body, type = 'text/plain; charset=utf-8', extra = {}) => {
       res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...extra });
@@ -920,6 +1059,24 @@ export function createBoardRoute(getBoard, setup = null) {
     try { parsed = new URL(raw, 'http://local'); } catch { return reply(404, '没有这个页面'); }
     if (raw.split('?')[0].includes('..') || !parsed.pathname.startsWith('/xuyi')) return reply(404, '没有这个页面');
     const rest = parsed.pathname.slice('/xuyi'.length);
+    if (updater && rest === '/setup/update') {
+      try {
+        if (req.method === 'GET') {
+          // 「检查更新」按钮：带 ?check=1 时现查一次，一分钟内最多一次。
+          if (parsed.searchParams.get('check') === '1' && Date.now() - lastManualCheck > 60 * 1000) {
+            lastManualCheck = Date.now();
+            return json(200, await updater.check());
+          }
+          return json(200, updater.get());
+        }
+        if (req.method !== 'POST') return reply(405, '只收 GET、POST', undefined, { Allow: 'GET, POST' });
+        if (req.headers['x-xuyi-setup'] !== '1') return reply(403, '缺少引导请求头');
+        if (!/^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type'] ?? ''))) return reply(415, '要 JSON');
+        return json(200, await updater.update());
+      } catch (error) {
+        return json(500, { error: String(error?.message ?? error).split(/\r?\n/)[0].slice(0, 300) });
+      }
+    }
     if (setup && setupWrites.has(rest)) {
       if (req.method !== 'POST') return reply(405, '只收 POST', undefined, { Allow: 'POST' });
       // 别的网页能发表单，但带不了自定义头、也不会被我们答复预检：这两条挡住跨站提交。
@@ -991,7 +1148,14 @@ export function create(ctx, config = {}, host) {
     prepareState: () => prepareStateOf(runtime),
     getPluginManager: () => { try { return ctx.get?.('pluginManager'); } catch { return undefined; } },
     core: args => callCore(runtime, dbPath, args, undefined, lifetime.signal) }) : null;
-  const route = board ? createBoardRoute(board.get, setup) : null;
+  // 外壳的指纹在 DSH 启动、行为文件第一次创建时记下；之后换新的行为文件沿用这一份，用来判断更新后要不要重启。
+  if (state && !state.bootShell) { try { state.bootShell = shellFingerprint(); } catch { state.bootShell = null; } }
+  const updater = config.updateCheck === false || runtime.mode !== 'packaged' ? null : createUpdater({
+    getPluginManager: () => ctx.get?.('pluginManager'),
+    shared: state ? (state.update ??= {}) : {},
+    bootShell: state?.bootShell ?? null,
+  });
+  const route = board ? createBoardRoute(board.get, setup, updater) : null;
   let stopBoardNotes = null;
   let stopClock = null;
 
@@ -999,6 +1163,7 @@ export function create(ctx, config = {}, host) {
     : callCore(runtime, dbPath, ['diary-due'], undefined, lifetime.signal);
 
   function start() {
+    updater?.start();
     if (config.diaryClock !== false) {
       // 到了用户设的钟点（默认晚上十点）把当天写成日记并定稿；DSH 没开错过的，补写前一天。
       stopClock = startDiaryClock(tickClock);
@@ -1017,6 +1182,7 @@ export function create(ctx, config = {}, host) {
   }
 
   function dispose() {
+    updater?.stop();
     stopClock?.();
     stopClock = null;
     stopBoardNotes?.();
