@@ -1053,16 +1053,26 @@ export function create(ctx, config = {}, host) {
       ? archiveGroupEvents(scope.slice('qq:group:'.length), session.id, event)
       : [archiveEvent(scope.slice('qq:c2c:'.length), session.id, event)].filter(Boolean);
     if (!rows.length) return;
-    if (state.queueSize >= 128) {
+    // 正在写的时候新来的消息先攒着，上一批写完后一次写进去：每次启动 Python 要半秒左右，
+    // 一句一启动的话，消息来得快（群聊刷屏、长时间连聊）就排不过来，以前排满 128 句就开始丢。
+    // 上限只防内存失控，正常聊天碰不到。
+    if (state.queueSize >= 5000) {
       warn('续忆写入积压，跳过一条会话事件');
       return;
     }
     state.queueSize++;
+    state.batch ??= [];
+    state.batch.push(rows);
+    if (state.batchQueued) return;
+    state.batchQueued = true;
+    let taken = [];
     state.pending = state.pending.then(async () => {
-      if (!lifetime.signal.aborted) await callCore(runtime, dbPath, ['ingest', '-'], JSON.stringify(rows), lifetime.signal);
+      state.batchQueued = false;
+      taken = state.batch.splice(0);
+      if (!lifetime.signal.aborted) await callCore(runtime, dbPath, ['ingest', '-'], JSON.stringify(taken.flat()), lifetime.signal);
     }).catch(() => {
-      if (!lifetime.signal.aborted) warn('续忆未能保存一条会话事件');
-    }).finally(() => state.queueSize--);
+      if (!lifetime.signal.aborted) warn(`续忆未能保存 ${taken.length} 条会话事件`);
+    }).finally(() => { state.queueSize -= taken.length; });
   }
 
   function bubbleText(agent) {

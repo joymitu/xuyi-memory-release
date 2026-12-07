@@ -365,6 +365,36 @@ test('small talk does not wait for the in-flight write before the reply', async 
   send('s1', { type: 'turn/end' });
 });
 
+test('a burst of messages is archived in full, merged into a few writes', async t => {
+  // 以前一句起一个 Python 进程排队写，消息来得快（群聊刷屏、长时间连聊）时队伍排满 128 就开始丢。
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-burst-'));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const prefsPath = join(folder, 'prefs.json');
+  const dbPath = join(folder, 'memory.sqlite');
+  writeFileSync(prefsPath, JSON.stringify({ sessionIds: { 'qqbot:bot:c2c:person': 's1' } }));
+  const handlers = {};
+  const warnings = [];
+  let tool;
+  apply({ on: (name, fn) => { handlers[name] = fn; },
+    logger: () => ({ warn: message => warnings.push(message) }),
+    systemPrompt: { context: () => {} },
+    tools: { register: spec => { tool = spec; } } },
+  { projectDir: dirname(dirname(fileURLToPath(import.meta.url))), dbPath, prefsPath, sessionSnapshot: false });
+  t.after(() => handlers.dispose());
+  const started = performance.now();
+  handlers['session/event']({ id: 's1' }, { type: 'turn/start' });
+  for (let i = 1; i <= 300; i++) handlers['session/event']({ id: 's1' }, user(i, `刷屏第${i}句`));
+  await tool.execute({ query: '刷屏' }, { agent: { id: 's1' } });   // 查询会先等存档写完
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(dbPath);
+  const count = db.prepare('select count(*) as n from events').get().n;
+  db.close();
+  assert.equal(count, 300);
+  assert.deepEqual(warnings.filter(w => /积压/.test(w)), []);
+  // 300 次逐条启动 Python 要几分钟；合并写入几秒就够。
+  assert.ok(performance.now() - started < 30000, `写 300 句用了 ${Math.round(performance.now() - started)} 毫秒`);
+});
+
 test('project directory is discovered on Windows and macOS without host config', t => {
   const home = mkdtempSync(join(tmpdir(), 'xuyi-home-'));
   t.after(() => rmSync(home, { recursive: true }));

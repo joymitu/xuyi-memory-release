@@ -158,7 +158,7 @@ export function apply(ctx, config = {}) {
     try { appendFileSync(join(runtime.dataDir, 'hot-reload.log'), `${new Date().toISOString()} ${line}\n`); } catch { /* 诊断不能拖垮聊天 */ }
   };
   const state = { turns: new Map(), snapshotted: new Set(), pending: Promise.resolve(),
-    queueSize: 0, learnedRoute: readJson(routeFile), picked: new Map(), held: new Map() };
+    queueSize: 0, batch: [], batchQueued: false, learnedRoute: readJson(routeFile), picked: new Map(), held: new Map() };
   const host = { ctx, config, home, runtime, dbPath, prefs, peerOf, routeFile, lifetime, state, warn };
   const loader = createLogicLoader({ file: logicFileOf(config, { home }), host, warn, log, createArgs: [ctx, config, host],
     fallbackDir: packageDir, boot: () => bootCreate(ctx, config, host) });
