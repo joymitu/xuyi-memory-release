@@ -4,12 +4,14 @@
 // 会话事件就换成新版本，不用退出 DSH。只有改这个文件、包结构或工具声明本身才需要重启。
 // 装进用户机器后 logic.js 就在包目录里，不会变，等于不做热更。
 import { appendFileSync, copyFileSync, existsSync, rmSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { create as bootCreate, findProjectDir, maybePrepare, readJson,
   resolvePeer, resolveRuntime, unavailablePage } from './logic.js';
 import { installRhythm } from './rhythm.js';
+import { installRotation } from './rotate.js';
 
 export * from './logic.js';
 
@@ -155,6 +157,16 @@ export function createLogicLoader({ file, boot, host = {}, warn = () => {}, log 
   return { start, check, reload, stop, get current() { return current; } };
 }
 
+// 官方 QQ 插件的 SessionManager 类。它的包只导出入口，按文件路径导入：和 QQ 插件自己导入的是同一个文件，
+// Node 给的就是同一份模块（气泡节奏包 SDK 也靠这一点）。
+export async function loadSessionManager(config = {}) {
+  if (config.sessionManagerLoader) return config.sessionManagerLoader();
+  const pkg = createRequire(import.meta.url).resolve('@tencent-connect/dsh-qqbot/package.json');
+  const file = join(dirname(pkg), 'lib', 'session', 'session-manager.js');
+  if (!existsSync(file)) return null;
+  return (await import(pathToFileURL(file).href)).SessionManager ?? null;
+}
+
 export function apply(ctx, config = {}) {
   const home = config.homeDir ?? homedir();
   const runtime = resolveRuntime(config, { home });
@@ -212,7 +224,24 @@ export function apply(ctx, config = {}) {
     }).catch(() => warn('QQ SDK 不可用，气泡之间不加停顿'));
   }
 
+  // 自动换新对话（见 rotate.js）：挂在官方 QQ 插件的会话管理上。QQ 插件被热替换后模块是新的一份，
+  // 所以每过一阵重新看一眼，没挂上就再挂；QQ 插件没装或认不出来，就不换，聊天照常。
+  const rotation = { checkedAt: -Infinity, uninstalls: [] };
+  const ensureRotation = () => {
+    if (config.autoNew === false || lifetime.signal.aborted || Date.now() - rotation.checkedAt < 60_000) return;
+    rotation.checkedAt = Date.now();
+    loadSessionManager(config).then(SessionManager => {
+      if (lifetime.signal.aborted) return;
+      const uninstall = installRotation(SessionManager,
+        info => loader.current?.shouldStartFresh?.(info) ?? false, { log });
+      if (uninstall) { rotation.uninstalls.push(uninstall); log('auto new hooked'); }
+    }).catch(() => {});
+  };
+  onDispose(ctx, () => { for (const off of rotation.uninstalls.splice(0)) off(); });
+  ensureRotation();
+
   ctx.on('session/event', (session, event) => {
+    ensureRotation();
     loader.check();
     loader.current?.onSessionEvent?.(session, event);
   });

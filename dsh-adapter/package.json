@@ -16,6 +16,7 @@
     "logic.js",
     "client.js",
     "rhythm.js",
+    "rotate.js",
     "cordis.patch.yml",
     "icon.png",
     "locale",

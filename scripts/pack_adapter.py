@@ -15,7 +15,7 @@ from importlib import metadata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ADAPTER_FILES = ["index.js", "logic.js", "client.js", "rhythm.js", "cordis.patch.yml", "package.json",
+ADAPTER_FILES = ["index.js", "logic.js", "client.js", "rhythm.js", "rotate.js", "cordis.patch.yml", "package.json",
                  "icon.png", "locale/zh.json", "locale/en.json"]
 REPO_URL = "https://github.com/joymitu/xuyi-memory-release"
 # README 里用到的图（都在 docs/images/ 下），打包时一起带上，npm 页面从 jsDelivr 取。

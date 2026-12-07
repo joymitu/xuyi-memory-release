@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installRhythm, typingDelay } from './rhythm.js';
-import { apply, archiveEvent, archiveGroupEvents, bubbleHint, createLogicLoader, dshPython, fallbackInterpreter, findProjectDir, logicFileOf, notePrompt, onDispose, noteScopeKey, parseDiary, parseGroupLines, parseNoteLines, pickBubbleCount, recordFailure, resolveNoteRoute, resolvePeer, resolveRuntime, resolveScope, startBoardNotes, sweepBoardNotes, venvPython } from './index.js';
+import { installRotation } from './rotate.js';
+import { apply, archiveEvent, archiveGroupEvents, bubbleHint, createLogicLoader, dshPython, fallbackInterpreter, findProjectDir, logicFileOf, loadSessionManager, notePrompt, onDispose, createLengthTracker, promptTokensOf, noteScopeKey, parseDiary, parseGroupLines, parseNoteLines, pickBubbleCount, recordFailure, resolveNoteRoute, resolvePeer, resolveRuntime, resolveScope, startBoardNotes, sweepBoardNotes, venvPython } from './index.js';
 
 test('official mapping gates private chats and carries identity over a new session', t => {
   const folder = mkdtempSync(join(tmpdir(), 'xuyi-dsh-'));
@@ -2290,4 +2291,119 @@ test('onDispose: falls back to the dispose event on hosts without effect, and cl
   listener();
   onDispose({ effect: () => { throw new Error('INACTIVE_EFFECT'); } }, () => calls.push('now'));
   assert.deepEqual(calls, ['event', 'now']);
+});
+
+// 照官方 QQ 插件 0.5.5 的 SessionManager 写的最小替身：sessions/inflight 两张表，remove 换一个新 id。
+function fakeQqManagerClass() {
+  let minted = 0;
+  return class SessionManager {
+    sessions = new Map(); inflight = new Map(); ids = new Map(); opened = []; removed = 0;
+    sessionKey(scope, peerId) { return `qqbot:app:${scope}:${peerId}`; }
+    currentSessionId(key) { return this.ids.get(key) ?? `session-old-${key}`; }
+    async remove(scope, peerId) { this.removed++; this.ids.set(this.sessionKey(scope, peerId), `session-new-${++minted}`); }
+    async getOrCreate(scope, peerId) {
+      const key = this.sessionKey(scope, peerId);
+      this.opened.push(this.currentSessionId(key));
+      return { sessionId: this.currentSessionId(key) };
+    }
+  };
+}
+
+test('auto new: swaps in a fresh conversation only when no live one exists and the judge says so', async () => {
+  const Manager = fakeQqManagerClass();
+  const asked = [];
+  let verdict = true;
+  const lines = [];
+  const off = installRotation(Manager, async info => { asked.push(info); return verdict; }, { log: line => lines.push(line) });
+  assert.equal(typeof off, 'function');
+  assert.equal(installRotation(Manager, () => true), null);                 // 不重复包
+  const manager = new Manager();
+  const first = await manager.getOrCreate('c2c', 'u1', 'sender', {});
+  assert.equal(first.sessionId, 'session-new-1');                           // 换成了新对话
+  assert.deepEqual(asked[0], { key: 'qqbot:app:c2c:u1', scope: 'c2c', peerId: 'u1', sessionId: 'session-old-qqbot:app:c2c:u1' });
+  assert.match(lines[0], /auto new: key=qqbot:app:c2c:u1 from=session-old-.* to=session-new-1/);
+  manager.sessions.set('qqbot:app:c2c:u1', {});                             // 刚聊过、对话还活着：不问、不换
+  await manager.getOrCreate('c2c', 'u1');
+  assert.equal(asked.length, 1);
+  manager.sessions.clear();
+  verdict = false;                                                          // 不该换：照旧
+  assert.equal((await manager.getOrCreate('c2c', 'u1')).sessionId, 'session-new-1');
+  off();
+  assert.equal(Manager.prototype.getOrCreate.name, 'getOrCreate');
+  verdict = true;
+  await manager.getOrCreate('c2c', 'u1');
+  assert.equal(asked.length, 2);                                            // 卸掉后不再介入
+});
+
+test('auto new: two messages at once rotate once, and any failure falls back to the old conversation', async () => {
+  const Manager = fakeQqManagerClass();
+  let release;
+  const gate = new Promise(done => { release = done; });
+  const off = installRotation(Manager, async () => { await gate; return true; });
+  const manager = new Manager();
+  const both = Promise.all([manager.getOrCreate('c2c', 'u2'), manager.getOrCreate('c2c', 'u2')]);
+  release();
+  const [a, b] = await both;
+  assert.equal(manager.removed, 1);
+  assert.equal(a.sessionId, b.sessionId);
+  off();
+  const Broken = fakeQqManagerClass();
+  installRotation(Broken, () => { throw new Error('judge broke'); });
+  const plain = new Broken();
+  assert.match((await plain.getOrCreate('c2c', 'u3')).sessionId, /^session-old-/);  // 出错不换，消息照常进旧对话
+  class Unknown { async getOrCreate() {} }                                  // QQ 插件改了内部：不装
+  assert.equal(installRotation(Unknown, () => true), null);
+  assert.equal(installRotation(undefined, () => true), null);
+});
+
+test('auto new: length comes from the last reply usage, only private chats, only after a quiet spell, and survives restarts', t => {
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-length-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  assert.equal(promptTokensOf({ inputTokens: 1000, cacheReadTokens: 150_000, cacheWriteTokens: 20, outputTokens: 50 }), 151_020);
+  assert.equal(promptTokensOf({ outputTokens: 5 }), null);
+  let clock = Date.UTC(2026, 11, 7, 10);
+  const file = join(folder, 'session-length.json');
+  const make = () => createLengthTracker({ file, now: () => clock, tokens: 150_000, idleMs: 3 * 3600_000 });
+  const tracker = make();
+  const reply = tokens => ({ type: 'assistant/message', time: clock, data: { usage: { inputTokens: 2000, cacheReadTokens: tokens - 2000 } } });
+  tracker.observe('s1', { type: 'user/message', time: clock, data: {} });
+  tracker.observe('s1', reply(120_000));
+  clock += 4 * 3600_000;
+  assert.equal(tracker.shouldStartFresh({ scope: 'c2c', sessionId: 's1' }), false);   // 还不够长
+  tracker.observe('s1', reply(160_000));
+  clock += 3600_000;
+  assert.equal(tracker.shouldStartFresh({ scope: 'c2c', sessionId: 's1' }), false);   // 够长，但刚聊过
+  clock += 2 * 3600_000;
+  assert.equal(tracker.shouldStartFresh({ scope: 'c2c', sessionId: 's1' }), true);
+  assert.equal(tracker.shouldStartFresh({ scope: 'group', sessionId: 's1' }), false); // 群聊不换
+  assert.equal(tracker.shouldStartFresh({ scope: 'c2c', sessionId: 'unknown' }), false);
+  assert.equal(make().shouldStartFresh({ scope: 'c2c', sessionId: 's1' }), true);     // DSH 重启后记录还在
+  tracker.observe('s1', { type: 'user/message', time: clock, data: {} });             // 又说话了：重新计时
+  assert.equal(tracker.shouldStartFresh({ scope: 'c2c', sessionId: 's1' }), false);
+});
+
+test('auto new: the shell hooks the QQ session manager once, asks the behaviour file, and unhooks on dispose', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-autonew-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const Manager = fakeQqManagerClass();
+  const original = Manager.prototype.getOrCreate;
+  const disposers = [];
+  const ctx = { effect: execute => { const off = execute(); disposers.push(off); return off; }, on: () => () => {},
+    systemPrompt: { context: () => {} }, tools: { register: () => {} } };
+  apply(ctx, { projectDir: dirname(dirname(fileURLToPath(import.meta.url))), dbPath: join(folder, 'm.sqlite'),
+    prefsPath: join(folder, 'p.json'), homeDir: folder, bubbleDelay: false, sessionManagerLoader: async () => Manager });
+  await new Promise(done => setTimeout(done, 20));
+  assert.notEqual(Manager.prototype.getOrCreate, original);
+  const manager = new Manager();
+  assert.match((await manager.getOrCreate('c2c', 'nobody')).sessionId, /^session-old-/);  // 没有长度记录：不换
+  for (const off of disposers.splice(0).reverse()) off();
+  assert.equal(Manager.prototype.getOrCreate, original);
+  const off = [];
+  apply({ ...ctx, effect: execute => { off.push(execute()); } }, { projectDir: dirname(dirname(fileURLToPath(import.meta.url))),
+    dbPath: join(folder, 'm.sqlite'), prefsPath: join(folder, 'p.json'), homeDir: folder, bubbleDelay: false, autoNew: false,
+    sessionManagerLoader: async () => Manager });
+  await new Promise(done => setTimeout(done, 20));
+  assert.equal(Manager.prototype.getOrCreate, original);                    // autoNew:false 不挂
+  for (const f of off.reverse()) f?.();
+  assert.equal(await loadSessionManager({ sessionManagerLoader: async () => 'x' }), 'x');
 });

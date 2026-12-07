@@ -78,7 +78,7 @@ class PackStageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = stage(Path(tmp) / "stage")
             py = out / "py"
-            for rel in ["index.js", "client.js", "rhythm.js", "cordis.patch.yml", "package.json",
+            for rel in ["index.js", "client.js", "rhythm.js", "rotate.js", "cordis.patch.yml", "package.json",
                         "py/xuyi/__init__.py", "py/xuyi/board.html", "py/xuyi/fonts/OFL.txt",
                         "py/yaml/__init__.py", "py/yaml/LICENSE"]:
                 self.assertTrue((out / rel).is_file(), rel)

@@ -902,7 +902,7 @@ export function createSetup({ profileDir, getPluginManager, core, prefsPath, pre
 const SELF_PACKAGE = 'dsh-xuyi-memory';
 export const updateCheckMs = 6 * 3600 * 1000;
 export const releaseSettleMs = 24 * 3600 * 1000;
-const SHELL_FILES = ['index.js', 'client.js', 'rhythm.js', 'cordis.patch.yml'];
+const SHELL_FILES = ['index.js', 'client.js', 'rhythm.js', 'rotate.js', 'cordis.patch.yml'];
 
 export function installedVersion(dir = packageDir) {
   const version = readJson(join(dir, 'package.json'))?.version;
@@ -1045,6 +1045,57 @@ export function startDiaryClock(run, { firstDelay = 15000, interval = 5 * 60 * 1
   return () => { stopped = true; clearTimeout(timer); };
 }
 
+// 自动换新对话的判断（真正去换的是外壳里的 rotate.js）：私聊对话最近一轮发给模型的总量到了门槛，
+// 并且隔了一阵没聊，就该换了。总量取自 DSH 每轮回复带的用量：没命中缓存的 + 命中缓存的 + 写入缓存的，
+// 就是这一轮整个对话有多长。记在档案旁边的小文件里，DSH 重启后接着用。
+export const autoNewTokens = 150_000;
+export const autoNewIdleMs = 3 * 3600_000;
+const LENGTH_KEEP = 200;
+
+export function promptTokensOf(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const parts = [usage.inputTokens, usage.cacheReadTokens, usage.cacheWriteTokens].map(Number);
+  if (!Number.isFinite(parts[0])) return null;
+  return parts.reduce((sum, n) => sum + (Number.isFinite(n) && n > 0 ? n : 0), 0);
+}
+
+export function createLengthTracker({ file, now = Date.now, tokens = autoNewTokens, idleMs = autoNewIdleMs } = {}) {
+  let seen = null;
+  const load = () => {
+    if (seen) return seen;
+    seen = new Map();
+    const saved = file ? readJson(file) : null;
+    for (const [id, entry] of Object.entries(saved?.sessions ?? {})) {
+      if (Number.isFinite(entry?.at)) seen.set(id, { tokens: Number(entry.tokens) || 0, at: entry.at });
+    }
+    return seen;
+  };
+  const save = () => {
+    if (!file) return;
+    try { writeJson(file, { sessions: Object.fromEntries(seen) }); } catch { /* 只影响要不要换，不能拖垮聊天 */ }
+  };
+  function observe(sessionId, event) {
+    if (!sessionId || (event?.type !== 'user/message' && event?.type !== 'assistant/message')) return;
+    const map = load();
+    const at = Number.isFinite(event.time) ? event.time : now();
+    const entry = map.get(sessionId) ?? { tokens: 0, at };
+    entry.at = Math.max(entry.at, at);
+    const size = event.type === 'assistant/message' ? promptTokensOf(event.data?.usage) : null;
+    if (size !== null) entry.tokens = size;
+    map.delete(sessionId);
+    map.set(sessionId, entry);
+    while (map.size > LENGTH_KEEP) map.delete(map.keys().next().value);
+    save();
+  }
+  // 只换私聊：群里大家共用一个对话，换了以后续忆也不给群聊递「上次聊到哪」。
+  function shouldStartFresh({ scope, sessionId } = {}) {
+    if (scope !== 'c2c' || !sessionId) return false;
+    const entry = load().get(String(sessionId));
+    return Boolean(entry && entry.tokens >= tokens && now() - entry.at >= idleMs);
+  }
+  return { observe, shouldStartFresh, get: id => load().get(id) };
+}
+
 export function createBoardRoute(getBoard, setup = null, updater = null) {
   let lastManualCheck = 0;
   return async (req, res) => {
@@ -1156,6 +1207,11 @@ export function create(ctx, config = {}, host) {
     bootShell: state?.bootShell ?? null,
   });
   const route = board ? createBoardRoute(board.get, setup, updater) : null;
+  const lengths = config.autoNew === false ? null : createLengthTracker({
+    file: join(dirname(dbPath), 'session-length.json'),
+    tokens: Number.isFinite(config.autoNewTokens) && config.autoNewTokens > 0 ? config.autoNewTokens : autoNewTokens,
+    idleMs: Number.isFinite(config.autoNewIdleHours) && config.autoNewIdleHours >= 0 ? config.autoNewIdleHours * 3600_000 : autoNewIdleMs,
+  });
   let stopBoardNotes = null;
   let stopClock = null;
 
@@ -1198,6 +1254,7 @@ export function create(ctx, config = {}, host) {
     const scope = scopeOf(session?.id);
     if (event?.type === 'turn/end') state.turns.delete(session?.id);
     if (!scope || lifetime.signal.aborted) return;
+    if (scope.startsWith('qq:c2c:')) lengths?.observe(session.id, event);
     if (event.type === 'request/header') {
       const chosen = routeOf(event.data?.header?.config);
       if (chosen && (state.learnedRoute?.provider !== chosen.provider || state.learnedRoute?.model !== chosen.model)) {
@@ -1374,6 +1431,9 @@ export function create(ctx, config = {}, host) {
     }
   }
 
-  return { start, dispose, handleRoute, onSessionEvent, bubbleText, bubblePreStep,
+  // 外壳的 rotate.js 在 QQ 好友来消息、眼下没有活着的对话时问这一句。
+  const shouldStartFresh = info => lifetime.signal.aborted ? false : Boolean(lengths?.shouldStartFresh(info));
+
+  return { start, dispose, handleRoute, onSessionEvent, shouldStartFresh, bubbleText, bubblePreStep,
     recallText, recallPreStep, isPrivatePeer, toolExecute, tickClock };
 }
