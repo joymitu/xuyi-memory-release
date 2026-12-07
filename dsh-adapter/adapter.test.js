@@ -2407,3 +2407,17 @@ test('auto new: the shell hooks the QQ session manager once, asks the behaviour 
   for (const f of off.reverse()) f?.();
   assert.equal(await loadSessionManager({ sessionManagerLoader: async () => 'x' }), 'x');
 });
+
+test('auto new: default threshold is about 43k tokens and 3 quiet hours', () => {
+  let clock = Date.UTC(2026, 11, 7, 10);
+  const tracker = createLengthTracker({ now: () => clock });
+  const reply = (id, tokens) => tracker.observe(id, { type: 'assistant/message', time: clock,
+    data: { usage: { inputTokens: 300, cacheReadTokens: tokens - 300 } } });
+  reply('short', 42_000);
+  reply('long', 44_000);
+  clock += 2.9 * 3600_000;
+  assert.equal(tracker.shouldStartFresh({ scope: 'c2c', sessionId: 'long' }), false);   // 不到 3 小时
+  clock += 0.2 * 3600_000;
+  assert.equal(tracker.shouldStartFresh({ scope: 'c2c', sessionId: 'long' }), true);
+  assert.equal(tracker.shouldStartFresh({ scope: 'c2c', sessionId: 'short' }), false);  // 不到 4.3 万
+});
