@@ -983,6 +983,9 @@ export function create(ctx, config = {}, host) {
   };
   const autoDeadline = Number.isFinite(config.autoDeadline) ? config.autoDeadline : defaultAutoDeadline;
   const random = typeof config.bubbleRandom === 'function' ? config.bubbleRandom : Math.random;
+  // 条数掷出来后保持几轮再重掷。DSH 只要提示和上一轮不同，就往对话里追加一整份新提示（约 220 字，
+  // 旧的不删、以后每次都重发）；每轮重掷时这类提示占了发给模型文字的八成，长对话因此涨得飞快。
+  const bubbleHold = Number.isInteger(config.bubbleHold) ? Math.min(50, Math.max(1, config.bubbleHold)) : 8;
   const board = config.diary === false ? null : boardManager(runtime, dbPath);
   const setup = board ? createSetup({ profileDir: resolve(config.profileDir ?? profileDirOf()), prefsPath: prefs,
     prepareState: () => prepareStateOf(runtime),
@@ -1074,9 +1077,17 @@ export function create(ctx, config = {}, host) {
     const mine = (messages ?? []).filter(message => message?.source?.kind === 'user').at(-1);
     const text = Array.isArray(mine?.content)
       ? mine.content.filter(block => block?.type === 'text').map(block => block.text).join('\n') : '';
+    state.held ??= new Map();
+    const held = state.held.get(agent.id);
+    if (held && held.left > 0) {
+      held.left--;
+      turn.bubbles = held.count;
+      return decision;
+    }
     const recent = state.picked.get(agent.id) ?? [];
     turn.bubbles = pickBubbleCount(text, recent, random);
     state.picked.set(agent.id, [...recent, turn.bubbles].slice(-4));
+    state.held.set(agent.id, { count: turn.bubbles, left: bubbleHold - 1 });
     return decision;
   }
 

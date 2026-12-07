@@ -574,6 +574,55 @@ test('each private turn gets one bubble hint in the prompt, rolled from that tur
   assert.equal(sections['xuyi-memory:bubbles'].text({ agent: { id: 'group' } }), '');
 });
 
+test('the bubble count holds for several turns so the prompt does not change every turn', async t => {
+  // DSH 每遇到和上一轮不同的提示就往对话里追加一整份，旧的不删。每轮重掷会让长对话涨得飞快。
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-hold-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const prefsPath = join(folder, 'prefs.json');
+  const map = id => writeFileSync(prefsPath, JSON.stringify({ sessionIds: { 'qqbot:bot:c2c:person': id } }));
+  const run = (hold, rolls, id) => {
+    map(id);
+    const sections = {}, hooks = [];
+    let roll = 0;
+    apply({ on: (name, fn) => { if (name === 'agent/pre-step') hooks.push(fn); else sections[name] = fn; },
+      systemPrompt: { context: spec => { sections[spec.name] = spec; } }, tools: { register: () => {} } },
+    { projectDir: dirname(dirname(fileURLToPath(import.meta.url))), dbPath: join(folder, id + '.sqlite'), prefsPath,
+      sessionSnapshot: false, autoRecall: false, diary: false, bubbleRandom: () => rolls[roll++ % rolls.length],
+      ...(hold === undefined ? {} : { bubbleHold: hold }) });
+    t.after(() => sections.dispose());
+    return async (session, turns) => {
+      const hints = [];
+      for (let i = 0; i < turns; i++) {
+        sections['session/event']({ id: session }, { type: 'turn/start' });
+        const message = user(i + 1, '今天下班路上碰到一个很久没见的同学').data;
+        for (const hook of hooks) await hook({ agent: { id: session }, messages: [message], signal: new AbortController().signal },
+          async () => ({ kind: 'enter', messages: [message] }));
+        hints.push(sections['xuyi-memory:bubbles'].text({ agent: { id: session } }));
+        sections['session/event']({ id: session }, { type: 'turn/end' });
+      }
+      return hints;
+    };
+  };
+  const changes = hints => hints.filter((hint, i) => i > 0 && hint !== hints[i - 1]).length;
+  // 掷出来依次是一条、三条、一条……：默认 8 轮才重掷一次，16 轮里提示最多变 1 次。
+  const held = await run(undefined, [0, 0.999], 'h1')('h1', 16);
+  assert.ok(held.every(Boolean));
+  assert.deepEqual(held.slice(0, 8), Array(8).fill(held[0]));
+  assert.deepEqual(held.slice(8), Array(8).fill(held[8]));
+  assert.notEqual(held[0], held[8]);
+  assert.equal(changes(held), 1);
+  // bubbleHold: 1 就是以前的每轮重掷。
+  const every = await run(1, [0, 0.999], 'h2')('h2', 16);
+  assert.equal(changes(every), 15);
+  // 新会话重新掷，不沿用上一个会话剩下的轮数。
+  const next = run(8, [0.999, 0], 'h3');
+  const first = await next('h3', 3);
+  map('h4');
+  const fresh = await next('h4', 1);
+  assert.match(first[2], /发三条/);
+  assert.match(fresh[0], /只发一条/);
+});
+
 test('typing delay follows the bubble length and stays within a human range', () => {
   for (const length of [0, 4, 12, 60, 400]) {
     for (const r of [0, 0.5, 0.999]) {
