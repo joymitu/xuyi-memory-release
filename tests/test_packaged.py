@@ -78,7 +78,7 @@ class PackStageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = stage(Path(tmp) / "stage")
             py = out / "py"
-            for rel in ["index.js", "client.js", "rhythm.js", "rotate.js", "cordis.patch.yml", "package.json",
+            for rel in ["index.js", "logic.js", "client.js", "rhythm.js", "rotate.js", "cordis.patch.yml", "package.json",
                         "py/xuyi/__init__.py", "py/xuyi/board.html", "py/xuyi/fonts/OFL.txt",
                         "py/yaml/__init__.py", "py/yaml/LICENSE"]:
                 self.assertTrue((out / rel).is_file(), rel)
@@ -99,6 +99,12 @@ class PackStageTests(unittest.TestCase):
             ingest = bare_run(py, db, ["ingest", "-"],
                               json.dumps([EVENT], ensure_ascii=False).encode("utf-8"), profile)
             self.assertEqual(ingest.returncode, 0, ingest.stderr.decode("utf-8", "replace"))
+            # 历史导入需要包内核心支持 known，不能只验证日常存档命令。
+            known = bare_run(py, db, ["known", "-"],
+                             json.dumps([[EVENT["scope"], EVENT["event_id"]],
+                                         [EVENT["scope"], "not-archived"]]).encode("utf-8"))
+            self.assertEqual(known.returncode, 0, known.stderr.decode("utf-8", "replace"))
+            self.assertEqual(json.loads(known.stdout), {"total": 2, "known": 1})
             env = {k: v for k, v in os.environ.items() if k != "PYTHONHOME"}
             env.update(PYTHONPATH=str(py), XUYI_PROFILE_DIR=str(profile), PYTHONUTF8="1")
             probe = subprocess.run([sys.executable, "-S", "-c",
