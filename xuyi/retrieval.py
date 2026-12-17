@@ -335,6 +335,40 @@ LATER_COSINE_NUMBER = 0.70  # 两句都带数字时，较近就算（数值变�
 LATER_HEAD = 3              # 只给排在最前的 3 条用户原话找后续
 # 「带数字」：阿拉伯数字，或中文数字后面跟量词/单位（「一万二」「三斤」；「一盒巧克力」不算）。
 NUMBER = re.compile(r"\d|[一二两三四五六七八九十百千万]+[万千百块元斤岁公里米分点度号]")
+
+# 只在私聊明确问本人薪额时使用。问「月薪」时不能因为共用一个「月」字，就把房租当成改口。
+PAY_WORDS = ("工资", "月薪", "薪水", "薪资")
+PAY = "(?:" + "|".join(PAY_WORDS) + ")"
+PAY_QUERY = re.compile(rf"(?:你还记得|还记得|现在|目前)?我(?:的)?(?:现在|目前|最近|每个?月|一个月)?的?{PAY}"
+                       r"(?:现在|目前|每个?月|一个月)?(?:是|有)?多少钱?(?:来着|了|吗|啊|呀)?[？?！!。]*")
+PAY_AMOUNT = (r"(?:\d+(?:\.\d+)?[千万kK]?|[零一二两三四五六七八九十百千万]+[千百万][零一二两三四五六七八九十百千万]*)"
+              r"\s*(?:元|块钱?)?")
+PAY_STATEMENT = re.compile(r"(?:(?:刚?换了工作|不是了|不对|更正一下|我记错了)[，,。！!])?"
+                           rf"(?:现在|目前)?(?:我的?)?(?:现在|目前|每个?月|一个月|税前|税后)?的?{PAY}"
+                           rf"(?:现在|目前|一直|到手|税前|税后)?(?:不是{PAY_AMOUNT}[，,])?(?:是|有|(?:涨到|降到|改成|调到)了?)?"
+                           rf"(?:一个月|每个?月)?\s*{PAY_AMOUNT}了?(?:[，,。！!；;]|$)")
+PAY_RETRACTION = re.compile(r"开玩笑|做梦|才怪|假的|说错了|是说|指的是|不是我|没(?:有|能)?[涨降]")
+MONTHLY_CHANGE = re.compile(rf"(?:涨|降|调)(?:了|到|至)[！!，,。\s]*(?:现在|目前|变成)?(?:一个月|每个?月)"
+                            rf"\s*{PAY_AMOUNT}了?[。！!\s]*")
+COMPETING_PAY = re.compile(r"工资|薪|月入|收入|租|房东|月供|贷|分期|开销|花销|支出|生活费|补贴|奖金|提成|保费|水电|存款|每个?月|一个月")
+
+
+def possible_pay_change(piece, later):
+    """省略主语的月金额只作待确认的线索；中间还提过别的收支或别人的工资就不猜。"""
+    if COMPETING_PAY.search(PAY_STATEMENT.sub("", piece['text'].strip(), count=1)):
+        return None
+    change = None
+    for new in later:  # 从新到旧。既检查改口之前的话题，也检查之后有没有澄清或撤回。
+        if new['sender_id'] != piece['sender_id'] or new['origin'] not in ('quoted', 'human_direct'):
+            continue
+        text = new['text'].strip()
+        if MONTHLY_CHANGE.fullmatch(text):
+            change = change or dict(new, possible_pay_change=True)
+        elif not PAY_QUERY.fullmatch(text) and (COMPETING_PAY.search(text) or PAY_RETRACTION.search(text)):
+            return None
+    return change
+
+
 # 判断「两句说的是同一件事」时，共有词里至少一个字不是虚字：「我最」不算，「酒了」「只猫」「在住」算。
 GLUE_CHARS = set("我你他她它的了是在最很都也就还又和吧呢啊吗被把给让要会能想喜欢爱吃喝个这那有没不么什好")
 # 判断「专有名字」更严：每个字都不能是功能字（「叫阿」这种跨词碎片不算名字）。
@@ -691,7 +725,7 @@ class Retriever:
     @staticmethod
     def _her_line(asked, reply):
         where = f"你以前被问「{asked['text'].strip()}」时的回答" if asked else "你以前在别处说过的自己的喜好或身世"
-        return render_line(reply) + f"｜这是{where}；这次说法要和它一致"
+        return render_line(reply) + f"｜这是{where}。仅供参考，别把旧回答当成真实经历或固定喜好"
 
     def _group_recall(self, scope, query, speaker, budget, her=False):
         """群里的自动提醒：只查这个群；最多 GROUP_LINES 条，每条写明是谁说的。
@@ -733,7 +767,8 @@ class Retriever:
             found = self.recall(scope, ASK_SHELL.sub(' ', query).strip() or query, 1600,
                                 sender_id=target, focus=True, strict=True, speaker=speaker)
             for piece in found['sources']:
-                if piece.get('role') != 'user' or piece.get('answer_to'):
+                if piece.get('role') != 'user' or piece.get('answer_to') \
+                        or (target and piece.get('sender_id') != target):
                     continue
                 if GROUP_PRIVATE.search(piece['text']) and not (speaker and piece['sender_id'] == speaker):
                     continue   # 别人的私事不当众说；本人问自己的事可以
@@ -751,7 +786,7 @@ class Retriever:
                 'used': self.counter.count(context), 'unit': self.counter.unit}
 
     def _her_own(self, scope, query, budget):
-        """自动提醒：问她自己的喜好时，把她以前的回答递给她，这次说法要一致。"""
+        """自动提醒：问她自己的喜好时，把她以前的回答递给她，供参考。"""
         pairs = self._her_answers(scope, query)
         if not pairs:
             return None
@@ -811,7 +846,7 @@ class Retriever:
         return {'context': context, 'sources': found['sources'], 'budget': budget,
                 'used': self.counter.count(context), 'unit': self.counter.unit}
 
-    def _later_mention(self, scope, piece, query, df=None, skip=()):
+    def _later_mention(self, scope, piece, query, df=None, skip=(), *, own_pay=False):
         """这件旧事后来又被提到的那句（最新的一句），没有就 None。
 
         第四批盲测：「女朋友叫小美」→「和小美分手了」、「体重120」→「瘦到110了」，新说法和问题、
@@ -828,7 +863,7 @@ class Retriever:
             event = json.loads(payload)
             text = event.get('text') or ''
             if event.get('role') != 'user' or event['event_id'] in skip or not text.strip() \
-                    or len(text) > 180 or is_bare_question({'role': 'user', 'text': text}) \
+                    or len(text) > 180 or (not own_pay and is_bare_question({'role': 'user', 'text': text})) \
                     or _moment_key(event) <= since or text.strip() == piece['text'].strip():
                 continue   # 一字不差的复读不是「后来又提到」，没有新内容
             later.append({'event_id': event['event_id'], 'sender_id': event['sender_id'], 'role': 'user',
@@ -837,6 +872,8 @@ class Retriever:
         if not later:
             return None
         later.sort(key=_moment_key, reverse=True)   # 最新的在前
+        if own_pay:
+            return possible_pay_change(piece, later)
         asked = set(terms(query))
         mine = topic_terms(piece['text']) - asked
         for new in later:   # 最新的在前
@@ -1026,6 +1063,7 @@ class Retriever:
                         if not fits(line):break
                         selected.append(extra)
                     omitted = set(replaced) | {event['event_id'] for event in source_events}
+        pay_question = day is None and scope.startswith('qq:c2c:') and bool(PAY_QUERY.fullmatch(query.strip()))
         if highlight_only:
             if not lines and her:
                 mine = self._her_own(scope, query, budget)
@@ -1035,7 +1073,7 @@ class Retriever:
                 mine = self._about_me(scope, query, budget)
                 if mine:
                     return mine
-            if not lines and related:
+            if not lines and related and not pay_question:  # 没有本人薪资证据时，不退回主题猜测
                 df = lambda term: index.document_frequency(self.store, scope, term)
                 fallback = auto_remember(self.store, scope, query, budget=min(budget, AUTO_RELATED_BUDGET),
                                          counter=self.counter, pair_budget=min(budget, 2 * AUTO_RELATED_BUDGET),
@@ -1066,6 +1104,10 @@ class Retriever:
                     'state_candidates':[],'candidate_chunks':0,'returned_chunks':len(selected),
                     'seconds':time.perf_counter()-start,'warnings':[]}
         lex_query, extra_terms, her_words, mood_query = focus_expansion(query) if focus else (query, set(), False, False)
+        own_pay = focus and pay_question
+        if own_pay:
+            lex_query = ' '.join(PAY_WORDS)
+            extra_terms = set(PAY_WORDS)
         if query.strip():
             expanded = lex_query
             # Pseudo-relevance feedback needs reliable document frequencies,
@@ -1210,6 +1252,13 @@ class Retriever:
             asking = self._latest_user_event(scope)
             if asking:
                 candidates = [p for p in candidates if p['event_id'] != asking]
+        if own_pay:
+            # 只有本人明确报出的金额能当锚点。房租、别人的工资、助手的猜测都不能靠语义近似混进来。
+            candidates = [p for p in candidates if p['role'] == 'user' and p['sender_id'] == scope.removeprefix('qq:c2c:')
+                          and p['origin'] in ('quoted', 'human_direct') and p['start'] == 0
+                          and PAY_STATEMENT.match(p['text'].strip()) and not PAY_RETRACTION.search(p['text'])
+                          and not re.search(r'[？?]', p['text'])]
+            candidates.sort(key=_moment_key, reverse=True)
         if focus and candidates:
             candidates = [p for p in candidates if not is_hedge(p)]
         if focus and candidates and scope.startswith("qq:group:"):
@@ -1227,8 +1276,12 @@ class Retriever:
         newer = {}
         if focus and candidates:
             # 拷问集二批问题 3：新说法排到旧说法前面，旧的标「以新的为准」。
-            newer = newer_versions(candidates, df if informative is not None else None,
-                                   total if informative is not None else 0, informative, query)
+            if own_pay:
+                newest = candidates[0]
+                newer = {p['event_id']: newest for p in candidates[1:] if _moment_key(p) < _moment_key(newest)}
+            else:
+                newer = newer_versions(candidates, df if informative is not None else None,
+                                       total if informative is not None else 0, informative, query)
             for old_id, new_piece in newer.items():
                 ids = [p['event_id'] for p in candidates]
                 if old_id in ids and new_piece['event_id'] in ids \
@@ -1343,13 +1396,17 @@ class Retriever:
                 skip = set(forgotten) | {p['event_id'] for p in selected} | {piece['event_id']}
                 if locals().get('asking'):
                     skip.add(asking)
-                follow = self._later_mention(scope, piece, query, df, skip)
+                follow = self._later_mention(scope, piece, query, df, skip, own_pay=own_pay)
             chain = []
             while follow and len(chain) < 3:   # 顺着往后找：字节→腾讯→米哈游
                 chain.append(follow)
+                if follow.get('possible_pay_change'):
+                    break
                 follow = self._later_mention(scope, follow, query, df,
                                              skip | {p['event_id'] for p in chain})
-            if chain:
+            if chain and chain[0].get('possible_pay_change'):
+                line += '｜金额可能已变，需确认'
+            elif chain:
                 # 后一句带改变字眼（搬家/离职/现在…）就是取代了前一句；否则只是「后来又提到过」。
                 line += ('｜之后有更新的说法，以新的为准（见下一行）' if replaces(chain[0])
                          else '｜后来又提到过（见下一行）')
@@ -1359,10 +1416,12 @@ class Retriever:
                 after = chain[n + 1] if n + 1 < len(chain) else None
                 tag = '｜这是后来又提到的' + (stale_flag(later_piece) or (
                     '｜之后有更新的说法，以新的为准' if after and replaces(after) else ''))
+                if later_piece.get('possible_pay_change'):
+                    tag += '，未说明是哪笔钱，先确认是否指工资'
                 if not fits(render_line(later_piece) + tag):
                     break
                 selected.append(dict(later_piece, later_of=piece['event_id']))
-            if informative is not None and piece['role'] == 'user' and piece['start'] == 0:
+            if not own_pay and informative is not None and piece['role'] == 'user' and piece['start'] == 0:
                 # 对称的一步：问句被留下时，把紧跟着的回答一起带回来（两者不一定共享词）。
                 answer = self._reply_after(scope, piece['event_id'])
                 if answer and not is_echo(answer, query) and not is_hedge(answer) \

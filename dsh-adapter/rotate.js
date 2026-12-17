@@ -31,6 +31,9 @@ export function installRotation(SessionManager, decide, { log = () => {} } = {})
           step = (async () => {
             const sessionId = String(this.currentSessionId(key));
             if (!await decide({ key, scope, peerId, sessionId })) return;
+            // 补档期间可能已经手动 /new 或打开了对话；remove 只看好友，不核对旧 id。
+            if (String(this.currentSessionId(key)) !== sessionId
+                || this.sessions?.has?.(key) || this.inflight?.has?.(key)) return;
             await this.remove(scope, peerId);
             log(`auto new: key=${key} from=${sessionId} to=${this.currentSessionId(key)}`);
           })().catch(error => log(`auto new skipped: ${error?.message ?? error}`))

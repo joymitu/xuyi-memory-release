@@ -1,11 +1,11 @@
-"""她自己的身世（老家、年纪、工作、学校）前后一致：问「你老家哪的」时，把她以前的回答递给她；
+"""她自己的身世（老家、年纪、工作、学校）仅供参考：问「你老家哪的」时，把她以前的回答递给她；
 问的是用户自己的，不递给她。"""
 import unittest
 
 from test_preference_phrasing import SCOPE
 from test_round4_wording import WordingBase
 from xuyi.highlights import asks_her
-from xuyi.personas import CHAT_STYLE, GROUP_STYLE
+from xuyi.personas import compose_prompt, compose_group_prompt, GROUP_STYLE
 from xuyi.retrieval import Retriever
 
 
@@ -34,7 +34,8 @@ class HerBackstoryTests(WordingBase):
         self.asked_before('你是哪里人呀', '成都的，小时候在那边长大')
         context = self.auto('你老家哪的')
         self.assertIn('成都', context)
-        self.assertIn('说法要和它一致', context)
+        self.assertIn('仅供参考，别把旧回答当成真实经历或固定喜好', context)
+        self.assertNotIn('说法要和它一致', context)
 
     def test_her_earlier_age_and_job_come_back(self):
         self.asked_before('你今年几岁了', '二十八，不小了')
@@ -53,10 +54,10 @@ class HerBackstoryTests(WordingBase):
         self.asked_before('你老家哪的呀', '成都的')
         self.assertEqual(self.auto('你多大了'), '')
 
-    def test_the_chat_rules_ask_for_a_steady_backstory(self):
-        for style in (CHAT_STYLE, GROUP_STYLE):
-            self.assertIn('身世', style)
-            self.assertIn('老家', style)
+    def test_custom_backstory_is_preserved(self):
+        text = "你来自一座虚构的小城。"
+        self.assertEqual(compose_prompt(text), text)
+        self.assertEqual(compose_group_prompt(text), text + "\n\n" + GROUP_STYLE)
 
 
 if __name__ == '__main__':

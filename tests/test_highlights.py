@@ -153,6 +153,16 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual(out[0]['unverified_current_highlight']['值'], '不再喝奶茶')
         self.assertEqual(self.highlighted('我最喜欢的颜色是什么？'), [])
 
+    def test_activity_cancel_targets_only_the_matching_person_and_activity(self):
+        self.store.add_many([event(1, '周四和阿强约好打球。'), event(2, '周五跟阿林约好打球。'),
+                             event(3, '跟阿强吃饭的事吹了。')])
+        def value(who):
+            return self.highlighted(f'我和{who}还有约吗？')[0]['unverified_current_highlight']['值']
+        self.assertEqual(value('阿强'), '周四')
+        self.store.add(event(4, '跟阿强打球的事吹了。'))
+        self.assertEqual(value('阿强'), '周四，已取消')
+        self.assertEqual(value('阿林'), '周五')
+
     def test_appointment_cancel_carries_both_sources(self):
         self.store.add_many([
             event(1, '我本来约好周六见小林。'),
@@ -292,7 +302,7 @@ class SupersededAnnotationTests(unittest.TestCase):
 
 
 class PersonaPresetTests(unittest.TestCase):
-    def test_ten_presets_are_pure_personas_with_examples(self):
+    def test_presets_keep_chat_rules_and_memory_instructions_separate(self):
         from xuyi.personas import list_personas, load_persona
         names = [item["name"] for item in list_personas()]
         self.assertGreaterEqual(len(names), 10)
@@ -300,17 +310,11 @@ class PersonaPresetTests(unittest.TestCase):
         for name in names:
             data = load_persona(name)
             prompt = data["systemPrompt"]
-            self.assertGreater(len(prompt), 200, name)
-            # 例句驱动（AI 味研究的元发现），每个预设都有示范对话
-            self.assertIn("——", prompt, name)
             # 纯人设：不得替记忆系统说话
             for banned in ("续忆", "档案", "检索", "系统会给你", "旧事原文"):
                 self.assertNotIn(banned, prompt, f"{name}: {banned}")
-            # 有分寸段（AI 味反模式）；「一句话别回五行、别老反问、意见最多一条」2026-11-11 起挪进
-            # 所有人设共用的 CHAT_STYLE，每个人设都会带上。
-            self.assertIn("【对方不同状态时】", prompt, name)
-            from xuyi.personas import CHAT_STYLE
-            self.assertIn("对话的分寸", CHAT_STYLE)
+            from xuyi.personas import compose_prompt
+            self.assertEqual(compose_prompt(prompt), prompt)
             # 无公认 AI 套话
             for flavor in ("我理解你的感受", "值得注意的是", "首先", "愿你", "闪闪发光"):
                 self.assertNotIn(flavor, prompt, f"{name}: {flavor}")

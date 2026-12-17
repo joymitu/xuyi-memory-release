@@ -111,7 +111,7 @@ def writing_voice(persona):
     if not body:
         return ""
     return (body + "\n\n（以上是你的人设。现在不是在 QQ 上发消息，而是你自己在写东西："
-            "照着这个人设的性格、和对方的关系、说话方式来写，用你自己的视角。）")
+            "用你自己的视角和口吻写，只写聊天里有依据的事。别把语气示例当作回忆，也别虚构关系或经历。）")
 
 
 def request_notes(db_path, scope, facts, persona, now):
@@ -300,7 +300,7 @@ def cached_diary(db_path, scope, day, messages, persona):
     return finalized(read(paths(db_path, scope, f"diary-{day}")[1]))
 
 
-def _direct_prompt(patch):
+def _profile_prompts(patch):
     # 装进 DSH 的包自带纯 Python 版 PyYAML；万一缺了，只是读不到人设（看板退回模板），不能拖垮存档。
     try:
         import yaml
@@ -318,7 +318,8 @@ def _direct_prompt(patch):
             if isinstance(config, dict) and isinstance(config.get("directPrompt"), str):
                 text = config["directPrompt"].strip()
                 if text:
-                    return text
+                    group = config.get("groupPrompt")
+                    return {"text": config["directPrompt"], "groupPrompt": group if isinstance(group, str) else None}
     return None
 
 
@@ -350,7 +351,7 @@ def find_persona(profile_root=None):
         patch = root / "cordis.patch.yml"
         if not patch.is_file():
             continue
-        text = _direct_prompt(patch)
-        if text:
-            return {"text": text, "source": str(patch)}
+        prompts = _profile_prompts(patch)
+        if prompts:
+            return {**prompts, "source": str(patch)}
     return None

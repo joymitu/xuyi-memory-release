@@ -111,35 +111,84 @@ window.__ModuleLoader__.load({
     }
 
     // 还没设置完（没装 QQ 插件 / 没选人设 / 还没聊过）就自动切到续忆页面，引导在那里。
-    // 每次 DSH 加载至多切一次；续忆的后台还没起来时隔几秒再看，最多看 6 次。
+    // 宿主弹窗或切到外部浏览器时只等本地界面，最多两分钟；后台失败另限六次。
     function watchSetup(layout) {
       if (typeof window.fetch !== "function") return null;
-      var fetch = window.fetch.bind(window);
-      var stopped = false, tries = 0, timer = null;
-      var opened = false;
-      try { opened = window.sessionStorage.getItem("xuyi-auto-opened") === "1"; } catch (ignored) {}
+      try { if (window.sessionStorage.getItem("xuyi-auto-opened") === "1") return null; } catch (ignored) {}
+      var info = layout.panelInfo, initial = info?.getSnapshot?.().activePanelId;
+      if (initial === PANEL_ID) return null;
+      var doc = window.document, selector = 'dialog[open], [role="dialog"][aria-modal="true"]';
+      var stopped = false, failures = 0, timer, deadline, settle, unsubscribe;
+      function stop() {
+        if (stopped) return;
+        stopped = true;
+        clearTimeout(timer);
+        clearTimeout(deadline);
+        clearTimeout(settle);
+        if (unsubscribe) unsubscribe();
+        window.removeEventListener("pagehide", stop);
+        window.removeEventListener("pointerdown", onInput, true);
+        window.removeEventListener("keydown", onInput, true);
+        window.removeEventListener("click", onInput, true);
+      }
+      function onInput(event) {
+        if (event.key === "Escape" || !event.target?.closest?.(selector)) return stop();
+        // 登录按钮会保留弹窗等待浏览器回跳；若点击后弹窗直接消失，按主动关闭处理。
+        if (event.type === "click") {
+          clearTimeout(settle);
+          settle = setTimeout(function () {
+            settle = null;
+            if (!doc?.querySelector(selector)) stop();
+          }, 500);
+        }
+      }
+      function waiting() {
+        if (stopped) return true;
+        var modal = doc?.querySelector(selector);
+        if (!modal && settle) { stop(); return true; }
+        if (!modal && !doc?.hidden && doc?.hasFocus?.() !== false) return false;
+        // 无法监听用户切页的旧宿主不延迟跳转，侧栏和插件详情页仍能手动打开。
+        if (!unsubscribe) stop();
+        else timer = setTimeout(tick, 5000);
+        return true;
+      }
+      function retry(ms) {
+        if (stopped || ++failures >= 6) return stop();
+        timer = setTimeout(tick, ms);
+      }
       function tick() {
-        if (stopped || opened || tries++ >= 6) return;
+        if (waiting()) return;
         function readState(path) {
-          return fetch(path, { cache: "no-store" }).then(function (res) {
+          return window.fetch(path, { cache: "no-store" }).then(function (res) {
             return res.ok ? res.json() : null;
           });
         }
         Promise.all([readState("/xuyi/setup/state"),
           readState("/qqbot/im-qqbot/bind").catch(function () { return null; })]).then(function (states) {
-          if (stopped || opened) return;
+          if (waiting()) return;
           var state = states[0], binding = states[1];
-          if (!state) { timer = setTimeout(tick, 5000); return; }
+          if (!state) return retry(5000);
           var done = binding && binding.phase === "bound"
             && state.qq && state.qq.installed && state.persona && state.persona.configured
             && state.health && state.health.ok;
-          if (done) return;
-          try { layout.selectPanel(PANEL_ID); opened = true; window.sessionStorage.setItem("xuyi-auto-opened", "1"); }
-          catch (error) { timer = setTimeout(tick, 3000); }
-        }).catch(function () { timer = setTimeout(tick, 5000); });
+          if (done) return stop();
+          try { layout.selectPanel(PANEL_ID); } catch (error) { return retry(3000); }
+          stop();
+          try { window.sessionStorage.setItem("xuyi-auto-opened", "1"); } catch (ignored) {}
+        }).catch(function () { retry(5000); });
       }
+      if (info?.subscribe && info.getSnapshot) {
+        unsubscribe = info.subscribe(function () {
+          if (info.getSnapshot().activePanelId !== initial) stop();
+        });
+      }
+      window.addEventListener("pagehide", stop);
+      window.addEventListener("pointerdown", onInput, true);
+      window.addEventListener("keydown", onInput, true);
+      window.addEventListener("click", onInput, true);
+      deadline = setTimeout(stop, 120000);
       timer = setTimeout(tick, 1500);
-      return function () { stopped = true; if (timer) clearTimeout(timer); };
+      return stop;
     }
 
     function registerHeaderButton(slots) {

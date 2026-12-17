@@ -6,6 +6,7 @@
 import os
 import unittest
 
+from xuyi import index
 from xuyi.consolidate import refresh_corrections
 from xuyi.retrieval import Retriever
 from xuyi.strength import rebuild
@@ -82,17 +83,18 @@ class SemanticFollowUp(unittest.TestCase):
         # 数值变了就是更新：旧的 3800 要标「以新的为准」，不是中性的「后来又提到过」。
         self.assertTrue(all("以新的为准" in l for l in lines if "3800" in l), lines)
 
-    @unittest.expectedFailure
-    def test_very_terse_update_is_a_known_miss(self):
-        # 已知做不到：「涨了！现在一个月一万二」和「我月薪8000」语义只有 0.62，低于带数字的门槛 0.70；
-        # 门槛不能再低——「月薪8000」和「房租3800」、「体重120」和「身高165」都在 0.68 左右。
+    def test_very_terse_update_is_possible_not_certain(self):
+        # 两句语义相似度只有 0.62。不能降低 0.70 的全局门槛：月薪/房租、体重/身高约 0.68。
         a = Archive()
         a.say(60, "我月薪8000，刚够花。").say(60, "加油", "assistant")
         chatter(a, [50, 40, 30])
         a.say(9, "涨了！现在一个月一万二。").say(9, "恭喜！", "assistant")
         chatter(a, [6, 3, 1])
-        # 「一万二」那句有时会作为排序的第二个猜测出现，那是运气；这里只看它有没有被「连上」。
-        self.assertIn("后来又提到", recall(a, "我现在工资多少？", embedder()))
+        context = recall(a, "我现在工资多少？", embedder())
+        self.assertTrue(any("一万二" in line and "后来又提到" in line for line in evidence(context)), context)
+        self.assertIn("8000", context)
+        self.assertIn("确认", context)
+        self.assertNotIn("以新的为准", context)
 
     def test_different_numbers_do_not_link(self):
         for old, other, query in [("我月薪8000，刚够花。", "我房租一个月3800，压力好大。", "我工资多少？"),
@@ -112,6 +114,89 @@ class SemanticFollowUp(unittest.TestCase):
         context = recall(a, "我家猫叫啥？", embedder())
         # 「豆豆」作为普通检索结果出现可以（和问题共有「我家…叫」），但不能被当成猫的「后来又提到」。
         self.assertNotIn("后来又提到", context)
+
+
+class PersonalPay(unittest.TestCase):
+    """不把改口当成另一个检索猜测，也不能把每月的一笔钱直接认作工资。"""
+
+    def lookup(self, a, query="我现在月薪多少？"):
+        self.addCleanup(a.store.close)
+        refresh_corrections(a.store, SCOPE)
+        rebuild(a.store, [SCOPE])
+        index.rebuild(a.store, SCOPE)
+        for model in ([None, embedder()] if MODEL else [None]):
+            retriever = Retriever(a.store, model)
+            yield retriever.recall(SCOPE, query, 1600, focus=True)
+            yield retriever.recall(SCOPE, query, 900, highlight_only=True, about_me=True)
+
+    def test_elliptical_updates_keep_both_quotes_and_provenance(self):
+        for old, change, query in [
+                ("我工资是9200元。", "降了，现在每月7800块。", "我的月薪现在是多少？"),
+                ("我的薪水是每月8700。", "涨到一个月一万三了！", "我目前工资多少？")]:
+            a = Archive().say(80, old)
+            chatter(a, [61, 43, 32])
+            a.say(10, change).say(1, "今天下雨了。")
+            for found in self.lookup(a, query):
+                with self.subTest(old=old, context=found["context"]):
+                    self.assertEqual([p["text"] for p in found["sources"]], [old, change])
+                    first, second = found["sources"]
+                    self.assertEqual(second.get("later_of"), first["event_id"])
+                    self.assertTrue(second.get("possible_pay_change"))
+                    self.assertIn("确认", found["context"])
+                    self.assertNotIn("以新的为准", found["context"])
+
+    def test_explicit_new_salary_is_not_just_a_guess(self):
+        a = Archive().say(30, "我月薪8300。").say(7, "我的工资现在涨到10600元了。")
+        for found in self.lookup(a):
+            lines = evidence(found["context"])
+            self.assertTrue(lines and "10600" in lines[0], lines)
+            self.assertTrue(all("以新的为准" in line for line in lines if "8300" in line), lines)
+            self.assertNotIn("可能", lines[0])
+
+    def test_competing_amounts_and_non_statements_are_not_salary_updates(self):
+        for text in ("房租现在涨到每月2800了！", "我房租现在一个月3800。", "我的月供降了，每月2650。",
+                     "同事月薪一万二。", "我朋友涨了，现在一个月一万三。", "还没涨到每月一万三。",
+                     "要是涨到一个月一万三就好了。", "涨到一个月一万三了吗？", "涨了！现在一个月一万三步。"):
+            a = Archive().say(50, "我月薪9000。").say(9, text)
+            for found in self.lookup(a):
+                with self.subTest(text=text, context=found["context"]):
+                    self.assertIn("9000", found["context"])
+                    self.assertNotIn(text, found["context"])
+                    self.assertNotIn("以新的为准", found["context"])
+
+    def test_intervening_topic_prevents_guessing(self):
+        for topic in ("我一个月房租4000。", "我同学的工资还没谈好。", "我房租多少来着？"):
+            a = Archive().say(50, "我月薪9000。").say(21, topic).say(7, "涨了，现在每月一万三。")
+            for found in self.lookup(a):
+                self.assertIn("9000", found["context"])
+                self.assertNotIn("一万三", found["context"])
+                self.assertNotIn("以新的为准", found["context"])
+
+    def test_later_clarification_or_forget_request_cancels_the_guess(self):
+        for clarification in ("我是说房租。", "没涨，刚才是做梦。", "刚才那句别记了，忘掉吧。"):
+            a = Archive().say(30, "我月薪9000。").say(9, "涨了！现在每月一万五。").say(7, clarification)
+            for found in self.lookup(a):
+                self.assertIn("9000", found["context"])
+                self.assertNotIn("一万五", found["context"])
+
+    def test_no_personal_salary_does_not_fall_back_to_a_colleagues_pay(self):
+        a = Archive().say(45, "我的同事工资11000。").say(9, "涨了，现在每月一万五。")
+        for found in self.lookup(a, "我工资多少？"):
+            self.assertFalse(found["sources"])
+        found = Retriever(a.store).recall(SCOPE, "我工资多少？", 900, highlight_only=True, about_me=True, related=True)
+        self.assertFalse(found["sources"])
+
+    def test_no_update_from_assistant_or_another_group_member(self):
+        a = Archive().say(50, "我月薪9000。").say(7, "涨了，现在每月一万三。", "assistant")
+        for found in self.lookup(a):
+            self.assertNotIn("一万三", found["context"])
+        group = "qq:group:" + "g" * 32
+        for n, event in enumerate(a.store.events(SCOPE)):
+            a.store.add(dict(event, scope=group, sender_id=("A", "B")[n], role="user", origin="quoted"))
+        index.rebuild(a.store, group)
+        found = Retriever(a.store).recall(group, "我现在月薪多少？", 900, group=True, speaker="A")
+        self.assertIn("9000", found["context"])
+        self.assertNotIn("一万三", found["context"])
 
 
 class HowToAddressMe(unittest.TestCase):

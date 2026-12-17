@@ -59,27 +59,30 @@ def day_messages(store, scope, day, limit=120, rows=4000):
     聊得再多也只取 `limit` 条：不是截掉开头只留结尾，而是从头到尾均匀抽，
     保证早上和晚上都还在，模型看到的是"这一天的样子"而不是"最后一百句"。
     """
+    if limit <= 0:
+        return []
     data = store.db.execute(
-        "SELECT json_extract(payload,'$.recorded_at'), json_extract(payload,'$.role'), "
+        "SELECT seq, json_extract(payload,'$.recorded_at'), json_extract(payload,'$.role'), "
         "json_extract(payload,'$.text') FROM events WHERE scope=? "
-        "ORDER BY json_extract(payload,'$.recorded_at') DESC LIMIT ?",
+        "ORDER BY json_extract(payload,'$.recorded_at') DESC, seq DESC LIMIT ?",
         (scope, rows)).fetchall()
-    out = []
-    for at, role, text in data:
-        if not at or not text or local_day(at) != day:
+    ordered = []
+    for seq, at, role, text in data:
+        if not at or not text:
             continue
-        out.append({"time": local_clock(at), "role": role, "text": text})
-    out.sort(key=lambda message: message["time"])
-    if len(out) <= limit:
-        return out
-    step = (len(out) - 1) / (limit - 1)
-    picked, seen = [], set()
-    for i in range(limit):
-        index = round(i * step)
-        if index not in seen:
-            seen.add(index)
-            picked.append(out[index])
-    return picked
+        moment = _local(at)
+        if moment.date().isoformat() == day:
+            ordered.append((moment, seq, role, text))
+    # 先按完整时间排序，同一时刻按入档顺序；抽样后才把显示时间缩成分钟。
+    ordered.sort()
+    if len(ordered) > limit:
+        if limit == 1:
+            ordered = ordered[-1:]
+        else:
+            step = (len(ordered) - 1) / (limit - 1)
+            ordered = [ordered[round(i * step)] for i in range(limit)]
+    return [{"time": moment.strftime("%H:%M"), "role": role, "text": text}
+            for moment, _, role, text in ordered]
 
 
 def diary(store, scope, notes=None, days=30, per_day=60, limit=4000):
@@ -87,7 +90,7 @@ def diary(store, scope, notes=None, days=30, per_day=60, limit=4000):
     rows = store.db.execute(
         "SELECT json_extract(payload,'$.event_id'), json_extract(payload,'$.recorded_at'), "
         "json_extract(payload,'$.role'), json_extract(payload,'$.text') FROM events "
-        "WHERE scope=? ORDER BY json_extract(payload,'$.recorded_at') DESC LIMIT ?",
+        "WHERE scope=? ORDER BY json_extract(payload,'$.recorded_at') DESC, seq DESC LIMIT ?",
         (scope, limit)).fetchall()
     from .board import pick_topics, topic_text
     buckets, order, by_event, topics_by_day = {}, [], {}, {}

@@ -142,7 +142,92 @@ class UnmarkedChangeTests(Base):
         self.assertEqual(self.current('我最喜欢什么颜色？'), '蓝色')
 
 
+class ExplicitPreferenceUpdateTests(unittest.TestCase):
+    OLD = '我最喜欢的零食是海苔。'
+    WITHDRAW = '我已经不喜欢海苔了。'
+    QUERY = '我最喜欢什么零食？'
+
+    def check(self, lines, expected, query=QUERY, *, source=-1, withdrawn=False):
+        with Store(':memory:') as store:
+            archive = Archive(store)
+            for line in (*lines, query):
+                archive.say(line)
+            for budget, options in ((900, dict(highlight_only=True, about_me=True)), (1600, dict(focus=True))):
+                with self.subTest(lines=lines, query=query, budget=budget):
+                    result = Retriever(store).recall(SCOPE, query, budget, **options)
+                    found = [p for p in result['sources'] if 'unverified_current_highlight' in p]
+                    if expected is None:
+                        self.assertEqual(found, [])
+                        continue
+                    self.assertEqual(len(found), 1)
+                    record = found[0]['unverified_current_highlight']
+                    self.assertEqual(record['值'], expected)
+                    self.assertEqual(found[0]['text'], lines[source])
+                    self.assertEqual('撤回' in record['属性'], withdrawn)
+                    if withdrawn:
+                        self.assertNotIn(self.OLD, result['context'])
+
+    def test_change_modifiers_are_not_part_of_the_category_or_value(self):
+        for change in ('又改成', '又换为', '已经改成', '改成了', '又换成了'):
+            self.check(['我最喜欢的动物是狐狸。', '我最喜欢的动物换成水獭了。',
+                        f'我最喜欢的动物{change}雪豹。'], '雪豹', '我最喜欢的动物是什么？')
+        self.check(['我最喜欢喝青柠茶。', '我最喜欢喝的又改成桂花乌龙了。'], '桂花乌龙', '我最喜欢喝什么？')
+        for title in ('改成了不起的盖茨比', '改成了了不起的盖茨比'):
+            self.check(['我最喜欢的书是小王子。', f'我最喜欢的书{title}。'],
+                       '了不起的盖茨比', '我最喜欢的书是哪本？')
+        for question in ('我最喜欢的动物又换成啥了', '我最喜欢的动物又改成哪种了'):
+            self.check([question], None, '我最喜欢的动物是什么？')
+        self.check(['我现在改喝桂花乌龙了。'], None, '我最喜欢喝什么？')
+
+    def test_retraction_is_evidence_not_a_new_favourite(self):
+        for later in (self.WITHDRAW, '我现在不喜欢海苔了。', '我不再喜欢海苔了。'):
+            self.check([self.OLD, later], '不再喜欢海苔', withdrawn=True)
+        self.check([self.OLD, '我最喜欢的饮料是玫瑰茶。', self.WITHDRAW], '不再喜欢海苔', withdrawn=True)
+        self.check([self.WITHDRAW], None)
+
+    def test_a_new_preference_after_retraction_including_changing_back(self):
+        self.check([self.OLD, '我已经不喜欢海苔了，我现在最喜欢的零食是米饼。'], '米饼')
+        self.check([self.OLD, '我不喜欢海苔了，我现在最喜欢的是米饼。'], '米饼')
+        self.check([self.OLD, self.WITHDRAW, '我现在最喜欢的零食是米饼。'], '米饼')
+        self.check([self.OLD, self.WITHDRAW, self.OLD], '海苔')
+        self.check([self.OLD, '我最喜欢的零食是米饼。'], None)
+
+    def test_only_unambiguous_first_person_retractions_count(self):
+        for later in ('我朋友已经不喜欢海苔了。', '我已经不喜欢海苔了吗？', '如果我已经不喜欢海苔了，你会怎么办？',
+                      '我不喜欢海苔饼了。', '我不喜欢他家的海苔了。', '别人说，我不喜欢海苔了。',
+                      '我可能不喜欢海苔了。', '我已经不喜欢海苔了吧。', '你说的不是我不喜欢海苔了。'):
+            self.check([self.OLD, later], '海苔', source=0)
+        self.check([self.OLD, '我最喜欢的食物是海苔。', self.WITHDRAW], '海苔', source=0)
+        self.check([self.OLD, '我最喜欢的零食换成米饼了。', self.WITHDRAW], '米饼', source=1)
+        self.check([self.OLD, '我最讨厌的零食是鱼干。', self.WITHDRAW], '鱼干', '我最讨厌什么零食？', source=1)
+        self.check([self.OLD, '我最喜欢的饮料是玫瑰茶。', self.WITHDRAW], '玫瑰茶', '我最喜欢的饮料是什么？', source=1)
+
+
 class IndexParityTests(Base):
+    def test_v4_missing_retractions_fall_back_then_heal_only_the_written_scope(self):
+        self.archive.say('我最喜欢的零食是海苔。').say('我已经不喜欢海苔了。')
+        before = self.store.events(SCOPE)
+        other = 'qq:c2c:' + 'a' * 64
+        event = dict(before[0], scope=other, sender_id='a' * 64, text='我最喜欢的零食是米饼。')
+        self.store.add(event)
+        index.update(self.store, other, [event])
+        # 规则 4 不把撤回句放进重点索引；原始记录是完整的。
+        self.store.db.execute('DELETE FROM highlight_lines WHERE scope=? AND seq IN '
+                              '(SELECT seq FROM events WHERE scope=? AND event_id=?)',
+                              (SCOPE, SCOPE, before[1]['event_id']))
+        self.store.db.execute('UPDATE highlight_rules SET version=4')
+        self.assertFalse(index.highlight_fresh(self.store, SCOPE))
+        self.assertEqual(self.current('我最喜欢什么零食？'), '不再喜欢海苔')
+        self.assertFalse(index.highlight_fresh(self.store, SCOPE))
+        self.archive.say('路过一棵树。')
+        self.assertTrue(index.highlight_fresh(self.store, SCOPE))
+        self.assertEqual(index.highlight_events(self.store, SCOPE), before)
+        self.assertEqual(self.current('我最喜欢什么零食？'), '不再喜欢海苔')
+        self.assertFalse(index.highlight_fresh(self.store, other))
+        self.assertEqual(self.store.events(other), [event])
+        self.assertIn('米饼', Retriever(self.store).recall(other, '我最喜欢什么零食？', 900,
+                                                        highlight_only=True)['context'])
+
     def test_new_phrasings_reach_the_highlight_index(self):
         lines = ['芒果是我最爱的水果', '我最喜欢蓝色', '我最爱吃的水果是芒果', '现在是草莓了',
                  '我以前最爱吃芒果，现在是草莓了']

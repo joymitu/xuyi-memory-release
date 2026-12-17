@@ -22,6 +22,7 @@ class DiaryVoiceTests(unittest.TestCase):
         self.assertTrue(asked["persona"].startswith(persona.strip()))
         self.assertNotIn(CHAT_STYLE_HEADING, asked["persona"])   # 「每条要短、最多分三条」不进日记
         self.assertIn("你自己的视角", asked["persona"])
+        self.assertIn("别把语气示例当作回忆", asked["persona"])
 
     def test_the_prompt_does_not_decide_the_users_gender(self):
         prompt = diary_prompt("2026-11-15", "周日", MESSAGES)

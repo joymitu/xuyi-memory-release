@@ -22,9 +22,10 @@ class DiaryTests(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def add(self, day, hour, minute, role, text, seq):
-        when = datetime(2026, 11, day, hour, minute, tzinfo=datetime.now().astimezone().tzinfo)
-        self.store.add({'scope': SCOPE, 'event_id': f'dsh:s:{seq}',
+    def add(self, day, hour, minute, role, text, seq, *, second=0, microsecond=0, scope=SCOPE):
+        when = datetime(2026, 11, day, hour, minute, second, microsecond,
+                        tzinfo=datetime.now().astimezone().tzinfo)
+        self.store.add({'scope': scope, 'event_id': f'dsh:s:{seq}',
                         'sender_id': PEER if role == 'user' else 'assistant', 'role': role,
                         'origin': 'quoted' if role == 'user' else 'assistant',
                         'recorded_at': when.astimezone(timezone.utc).isoformat(), 'text': text})
@@ -80,6 +81,32 @@ class DiaryTests(unittest.TestCase):
         self.assertEqual(len(messages), 10)
         self.assertEqual(messages[0]['text'], '第0句')
         self.assertEqual(messages[-1]['text'], '第199句')
+
+    def test_same_minute_corrections_keep_full_time_then_arrival_order(self):
+        # 补录可能比后来的消息更晚入档；时间完全相同才按入档顺序。
+        self.add(9, 8, 0, 'user', '改成周六', 3, second=49, microsecond=200_000)
+        self.add(9, 8, 0, 'assistant', '周六见', 4, second=49, microsecond=200_000)
+        self.add(9, 8, 0, 'assistant', '周五见', 2, second=49, microsecond=100_000)
+        self.add(9, 8, 0, 'user', '周五方便吗', 1, second=5)
+        self.add(9, 8, 0, 'user', '别人的话', 1, second=15, scope='qq:c2c:' + 'e' * 64)
+        messages = day_messages(self.store, SCOPE, '2026-11-09')
+        self.assertEqual([m['text'] for m in messages], ['周五方便吗', '周五见', '改成周六', '周六见'])
+        self.assertEqual(messages[0], {'time': '08:00', 'role': 'user', 'text': '周五方便吗'})
+
+    def test_dense_sampling_keeps_endpoints_and_stable_cutoffs(self):
+        for i in range(8):
+            self.add(9, 8, 0, 'user', str(i), i, second=i // 2)
+
+        def texts(**kwargs):
+            return [m['text'] for m in day_messages(self.store, SCOPE, '2026-11-09', **kwargs)]
+
+        self.assertEqual(texts(limit=3), ['0', '4', '7'])
+        self.assertEqual(texts(limit=2), ['0', '7'])
+        self.assertEqual(texts(limit=1), ['7'])
+        self.assertEqual(texts(limit=0), [])
+        self.assertEqual(texts(rows=3), ['5', '6', '7'])
+        entries = diary(self.store, SCOPE, per_day=3)['days'][0]['entries']
+        self.assertEqual([m['text'] for m in entries], ['5', '6', '7'])
 
     def test_day_cap_and_empty_scope(self):
         book = self.build()

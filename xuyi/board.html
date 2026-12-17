@@ -224,20 +224,75 @@ details.raw[open] summary::before { content: "▾ "; }
   border-radius: 999px; padding: 6px 16px; cursor: pointer; }
 .btn.ghost { color: var(--ink); background: transparent; border-color: var(--line); }
 .btn:disabled { opacity: .5; cursor: wait; }
-.presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; margin: 6px 0 12px; }
-.preset { display: flex; flex-direction: column; align-items: flex-start; border: 1px solid var(--card-line);
-  background: var(--page); border-radius: 10px; padding: 9px 12px; }
-.preset-choice { flex: 1; width: 100%; padding: 0; border: 0; text-align: left; background: transparent;
-  cursor: pointer; font: 13px/1.5 var(--sans); color: var(--ink-2); }
-.preset b { display: block; color: var(--ink); font-weight: 500; font-size: 14px; margin-bottom: 2px; }
-.preset.on { border-color: var(--center); box-shadow: inset 0 0 0 1px var(--center); }
-.preset-detail { margin-top: 6px; padding: 3px 9px; font-size: 12px; }
-.persona-editor { border: 1px solid var(--card-line); border-radius: 10px; padding: 12px; margin: 0 0 12px; }
-.persona-editor label { display: block; color: var(--ink); font-weight: 600; margin-bottom: 4px; }
-.persona-editor textarea { min-height: 12em; }
+.presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(196px, 100%), 1fr)); gap: 10px; margin: 6px 0 16px; }
+.preset { position: relative; display: flex; flex-direction: column; align-items: flex-start; border: 1px solid var(--card-line);
+  background: var(--card); border-radius: 11px; padding: 12px 13px 8px; }
+.preset-choice { flex: 1; display: block; width: 100%; padding: 0; border: 0; text-align: left; background: transparent;
+  cursor: pointer; font: 13px/1.55 var(--sans); color: var(--ink-2); }
+.preset-choice::after { content: ""; position: absolute; inset: 0; border-radius: 11px; }
+.preset b { display: block; color: var(--ink); font-weight: 600; font-size: 14px; margin: 0 56px 4px 0; }
+.preset:not(.on):hover { background: var(--page); }
+.preset.on { background: var(--page); border-color: var(--center); box-shadow: inset 0 0 0 1px var(--center); }
+.preset-mark { display: none; position: absolute; right: 10px; top: 10px; padding: 1px 7px;
+  border-radius: 999px; color: var(--ink-2); font: 500 12px/19px var(--sans); pointer-events: none; }
+.preset.applied .preset-mark, .preset.on .preset-mark { display: block; }
+.preset.on .preset-mark { background: var(--center); color: var(--center-ink); }
+.preset-detail { position: relative; margin-top: 5px; padding: 4px 0; color: var(--ink-2); border: none;
+  background: transparent; font: 12px var(--sans); cursor: pointer; }
+.preset-detail:hover { text-decoration: underline; color: var(--ink); }
+.preset-choice:focus-visible::after, .preset-detail:focus-visible, .persona-confirm button:focus-visible,
+.persona-editor :is(button, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--center); outline-offset: 3px; }
+.preset-choice:focus-visible { outline: none; }
+.preset, .preset button { scroll-margin-bottom: 90px; }
+/* 顶层对话框悬在引导或设置页之上；只让正文滚动，不挪动下方的卡片。 */
+html:has(.persona-editor[open]), .setup:has(.persona-editor[open]) { overflow: hidden; }
+.persona-editor { position: fixed; inset: 0; width: min(560px, calc(100% - 32px)); max-width: none;
+  max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); margin: auto; padding: 0; overflow: auto;
+  overscroll-behavior: contain; border: 1px solid var(--card-line); border-radius: 16px; color: var(--ink);
+  background: var(--card); box-shadow: 0 16px 70px rgba(15,18,24,.24); }
+.persona-editor[open] { display: flex; flex-direction: column; }
+.persona-editor::backdrop { background: rgba(23,26,33,.42); }
+.persona-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 22px 0; }
+.persona-heading label { color: var(--ink); font: 500 21px/1.4 var(--serif); overflow-wrap: anywhere; }
+.persona-heading button { flex: 0 0 34px; height: 34px; border: 0; border-radius: 50%; cursor: pointer;
+  font: 22px/1 var(--sans); background: transparent; color: var(--ink-2); }
+.persona-heading button:hover { background: var(--page); color: var(--ink); }
+.persona-body { min-height: 3em; overflow: auto; overscroll-behavior: contain; padding: 4px 22px 16px; }
+.persona-editor .persona-body p { font-size: 13px; line-height: 1.6; margin: 0 0 14px; color: var(--ink-2); }
+.persona-editor [data-preview] { white-space: pre-wrap; overflow-wrap: anywhere; font: 15px/1.85 var(--sans); }
+.persona-editor textarea.own { display: block; margin: 4px 0; min-height: 8em; height: min(36vh, 20em);
+  line-height: 1.8; overscroll-behavior: contain; }
+.persona-editor [data-legacy] { font-size: 13px; margin-top: 10px; }
+.persona-editor summary { cursor: pointer; }
+.persona-footer { flex: none; padding: 14px 22px 18px; border-top: 1px solid var(--line); }
+.persona-footer .say { margin: 0 0 10px; }
+.persona-footer .say:empty { display: none; }
 .persona-editor-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.persona-confirm { border: 1px solid var(--center); border-radius: 10px; padding: 10px 12px; margin: 0 0 12px; background: var(--page); }
-.persona-confirm p { margin: 0 0 8px; color: var(--ink); }
+.persona-footer > .persona-editor-actions { justify-content: flex-end; }
+.persona-footer .btn { min-height: 38px; }
+.persona-footer:has([data-confirm]:not([hidden])) > .persona-editor-actions { display: none; }
+.persona-editor .persona-footer .persona-confirm { margin: 0; padding: 0; position: static; border: 0; }
+@media (max-width: 480px) {
+  .persona-heading { padding: 12px 14px 0; }
+  .persona-body { padding-inline: 14px; }
+  .persona-footer { padding: 12px 14px; }
+  .persona-footer .btn { min-height: 42px; padding-inline: 12px; }
+  .persona-editor textarea.own { font-size: 16px; }
+}
+.setup:has(.presets) { padding-bottom: 0; }
+.setup .persona-confirm { margin-inline: -30px; padding-inline: 16px; }
+.persona-confirm { position: sticky; bottom: 0; z-index: 2; background: var(--card); padding: 12px 0;
+  border-top: 1px solid var(--line); text-align: center; }
+.persona-confirm .persona-editor-actions { justify-content: center; }
+.persona-confirm [data-yes] { padding-inline: 22px; }
+.persona-confirm [data-question] { margin: 0 0 10px; color: var(--ink); overflow-wrap: anywhere; }
+.persona-confirm [data-question]:empty { display: none; }
+@media (max-width: 480px) {
+  .setup-card:has(.presets) { padding: 22px 16px; }
+  .setup .persona-confirm { margin-inline: -16px; }
+  .persona-confirm [data-yes] { padding-inline: 12px; }
+}
 .own-list h4 { margin: 4px 0 6px; font-size: 14px; color: var(--ink); font-weight: 600; }
 .own-item { border: 1px solid var(--card-line); border-radius: 10px; padding: 8px 12px; margin-bottom: 8px; background: var(--page); }
 .own-item.on { border-color: var(--center); box-shadow: inset 0 0 0 1px var(--center); }
@@ -436,7 +491,9 @@ const withToken = path => token ? path + (path.includes('?') ? '&' : '?') + 't='
 const api = path => fetch(withToken(path)).then(r => r.json());
 // 嵌在 DSH 面板里时，按 Esc 让外层把日记本收起来。
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && window.parent !== window) window.parent.postMessage({ type: 'xuyi-diary-close' }, '*');
+  if (event.key === 'Escape' && window.parent !== window && !document.querySelector('.persona-editor[open]')) {
+    window.parent.postMessage({ type: 'xuyi-diary-close' }, '*');
+  }
 });
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 let current = null;
@@ -692,7 +749,7 @@ function watchNotes(scope, pending) {
 // ← → 翻页（← 更早，→ 更新）。
 document.addEventListener('keydown', event => {
   if (!diaryData || !currentDay || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
-  if (event.target.closest?.('input, textarea, select, [contenteditable]')) return;
+  if (event.target.closest?.('input, textarea, select, [contenteditable]') || document.querySelector('.persona-editor[open]')) return;
   const days = diaryData.days;
   const index = days.findIndex(day => day.date === currentDay);
   const target = days[index + (event.key === 'ArrowLeft' ? 1 : -1)];
@@ -736,131 +793,324 @@ function renderPrepare(p) {
 
 // 选TA的样子（人设 + 群里怎么回）：设置页和引导共用。
 // 换人设要先点「确定」：点一下预设不会马上覆盖。自己写的人设存在「我写的人设」里，换走也不丢。
-function personaBlock(box, sayId, { kicker = '', onSaved } = {}) {
+function personaBlock(box, sayId, { kicker = '', onSaved, wizard = false } = {}) {
   const s = setupState;
-  const choices = s.presets ?? [];
+  // 仅在引导明确读到未配置时预选。保存仍走同一个确认流程。
+  const initial = wizard && s.persona?.configured === false
+    ? s.presets?.find(p => p.name === 'deepseek') : null;
+  const choices = initial ? [initial, ...s.presets.filter(p => p !== initial)] : (s.presets ?? []);
+  const selected = initial?.name ?? s.persona?.name;
   const owns = s.own ?? [];
   const editorId = `${sayId}Editor`, detailSayId = `${sayId}Detail`;
   const usingOwn = Boolean(s.persona?.configured && !s.persona?.name);
   const inUse = o => usingOwn && s.persona?.own_id === o.id;
-  const presets = choices.map((p, i) => `<div class="preset${s.persona?.name === p.name ? ' on' : ''}">`
-    + `<button class="preset-choice" data-name="${esc(p.name)}"><b>${esc(p.label)}</b>${esc(p.description)}</button>`
+  const presets = choices.map((p, i) => `<div class="preset${selected === p.name ? ' on' : ''}${s.persona?.name === p.name ? ' applied' : ''}">`
+    + `<button class="preset-choice" data-name="${esc(p.name)}" aria-pressed="${selected === p.name}"><b>${esc(p.label)}${initial === p ? " · 默认" : ""}</b>${esc(p.description)}</button>`
+    + `<span class="preset-mark">${s.persona?.name === p.name ? '使用中' : '✓ 已选'}</span>`
     + (typeof p.systemPrompt === 'string' && p.systemPrompt.trim()
-      ? `<button class="btn ghost preset-detail" data-detail="${i}" aria-label="查看${esc(p.label)}的详情" aria-expanded="false" aria-controls="${editorId}">查看详情</button>` : '')
+      ? `<button class="preset-detail" aria-haspopup="dialog" data-detail="${i}" aria-label="查看${esc(p.label)}的详情" aria-expanded="false" aria-controls="${editorId}">查看详情</button>` : '')
     + '</div>').join('');
   const ownItems = owns.map((o, i) => `<div class="own-item${inUse(o) ? ' on' : ''}">`
     + `<p>${esc(o.preview)}${o.text.length > o.preview.length ? '……' : ''}</p>`
-    + `<button class="btn ghost" data-own-edit="${i}" aria-controls="${editorId}">查看/修改</button>`
+    + `<button class="btn ghost" data-own-edit="${i}" aria-haspopup="dialog" aria-controls="${editorId}">查看/修改</button>`
     + (inUse(o) ? '<span class="ok">正在用</span>'
       : `<button class="btn ghost" data-own-use="${i}">用这份</button>`
         + `<button class="btn ghost" data-own-forget="${i}">删掉</button>`)
     + '</div>').join('');
   const saved = s.persona?.configured;
   const current = saved ? `正在用<b>${esc(s.persona.label)}</b>。`
-    + (s.persona.outdated ? `这个预设有新版了（不再默认你是男生），点一下「${esc(s.persona.label)}」就能更新。` : '')
+    + (s.persona.outdated ? `新版去掉了固定回复规则，点一下「${esc(s.persona.label)}」就能更新。` : '')
     + (bindState?.phase === 'bound' ? '' : '绑定 QQ 后会使用这份人设。') : '';
-  box.innerHTML = (kicker ? `<div class="wiz-kicker">${kicker}</div><h3>选TA的样子</h3>`
-      : `<h3>TA的样子${saved ? '<span class="ok">✓ 已保存</span>' : ''}</h3>`)
-    + `<p>${current}挑一个，或者自己写几句：TA是什么性格、跟你什么关系、说话什么样。</p>`
-    + '<div class="persona-confirm" data-confirm hidden><p data-question></p>'
-    + '<div class="persona-editor-actions"><button class="btn" data-yes>确定</button>'
-    + '<button class="btn ghost" data-no>取消</button></div></div>'
+  box.innerHTML = (kicker ? `<div class="wiz-kicker">${kicker}</div><h3>选择人设</h3>`
+      : `<h3>聊天人设${saved ? '<span class="ok">✓ 已保存</span>' : ''}</h3>`)
+    + `<p>${current}点卡片选择人设，确认后才生效。</p>`
+    + (s.persona?.previous ? '<button class="btn ghost" data-previous aria-haspopup="dialog" aria-expanded="false">查看正在使用的旧版全文</button>' : '')
     + `<div class="presets">${presets}</div>`
     + (owns.length ? `<div class="own-list"><h4>我写的人设</h4>${ownItems}</div>` : '')
-    + `<div class="persona-editor" id="${editorId}" hidden>`
-    + `<label for="${editorId}Text"></label><p data-editor-hint></p>`
-    + `<textarea class="own" id="${editorId}Text" maxlength="4000"></textarea>`
-    + '<div class="persona-editor-actions"><button class="btn" data-save-detail>保存并使用</button>'
-    + '<button class="btn ghost" data-close-detail>取消</button></div>'
-    + `<div class="say" role="status" id="${detailSayId}"></div></div>`
-    + '<textarea class="own" data-own-text placeholder="也可以自己写：TA是什么性格、和你什么关系、说话什么样……"></textarea>'
-    + '<button class="btn ghost" data-own>用我写的</button>'
+    + `<dialog class="persona-editor" id="${editorId}" aria-modal="true" aria-labelledby="${editorId}Title" aria-describedby="${editorId}Hint" hidden>`
+    + `<div class="persona-heading"><label id="${editorId}Title" for="${editorId}Text"></label>`
+    + '<button type="button" data-dismiss-detail aria-label="关闭人设详情">×</button></div>'
+    + `<div class="persona-body"><p id="${editorId}Hint" data-editor-hint></p><div data-preview tabindex="0"></div>`
+    + `<textarea class="own" id="${editorId}Text" aria-label="人设" maxlength="12000" placeholder="写下 TA 的性格、喜好，或者你们平时怎么相处。"></textarea>`
+    + '<details data-legacy hidden><summary>查看原来的群聊内容</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></details></div>'
+    + `<div class="persona-footer"><div class="say" role="status" id="${detailSayId}"></div>`
+    + '<div class="persona-editor-actions"><button class="btn ghost" data-edit-detail>编辑并另存</button>'
+    + '<button class="btn ghost" data-close-detail>取消</button>'
+    + '<button class="btn" data-save-detail>保存并使用</button></div></div></dialog>'
+    + '<button class="btn ghost" data-own aria-haspopup="dialog" aria-expanded="false">自己写人设</button>'
     + `<p style="margin-top:12px">群里：<select class="hour" data-group>`
     + `<option value="mention"${s.persona?.group_reply !== 'all' ? ' selected' : ''}>有人 @ TA才回</option>`
     + `<option value="all"${s.persona?.group_reply === 'all' ? ' selected' : ''}>每条都可能接话</option>`
-    + `</select></p><div class="say" role="status" id="${sayId}"></div>`;
+    + `</select></p><div class="say" role="status" id="${sayId}"></div>`
+    + '<div data-confirm-slot></div><div class="persona-confirm" data-confirm hidden><p data-question></p>'
+    + '<div class="persona-editor-actions"><button class="btn ghost" data-no>取消</button>'
+    + '<button class="btn" data-yes>确定</button></div></div>';
   const group = box.querySelector('[data-group]');
   const editor = box.querySelector('.persona-editor');
   const editorText = editor.querySelector('textarea');
+  const legacy = editor.querySelector('[data-legacy]');
+  const writeOwn = box.querySelector('[data-own]');
   const saveDetail = editor.querySelector('[data-save-detail]');
+  const preview = editor.querySelector('[data-preview]');
+  const editDetail = editor.querySelector('[data-edit-detail]');
+  const dismiss = editor.querySelector('[data-dismiss-detail]');
+  const cancelDetail = editor.querySelector('[data-close-detail]');
+  const slot = box.querySelector('[data-confirm-slot]');
   const confirmBox = box.querySelector('[data-confirm]');
-  let active = null, saving = false, pending = null;
+  let active = null, saving = false, pending = null, picker = null;
+  const yes = confirmBox.querySelector('[data-yes]');
+  const no = confirmBox.querySelector('[data-no]');
+  const cards = box.querySelectorAll('[data-name]');
+  const highlight = name => {
+    cards.forEach(button => {
+      const on = button.dataset.name === name;
+      button.setAttribute('aria-pressed', String(on));
+      button.parentElement.classList.toggle('on', on);
+    });
+    box.querySelectorAll('.own-item').forEach((item, i) => item.classList.toggle('on', !name && inUse(owns[i])));
+  };
   const keepNote = usingOwn ? '你写的那份会一直留在「我写的人设」里，随时能换回来。' : '';
   // 先问一句再动手：pending 是点「确定」后要做的事，点「取消」就什么都不改。
   const ask = (question, action, revert = null) => {
     if (saving) return;
     pending?.revert?.();
     pending = { action, revert };
+    yes.textContent = '确定';
+    no.hidden = false;
     confirmBox.querySelector('[data-question]').textContent = question;
     confirmBox.hidden = false;
-    confirmBox.scrollIntoView?.({ block: 'nearest' });
-    confirmBox.querySelector('[data-yes]').focus();
+    if (!active) confirmBox.scrollIntoView?.({ block: 'nearest' });
+    yes.focus({ preventScroll: Boolean(active) });
   };
-  confirmBox.querySelector('[data-no]').onclick = () => {
+  no.onclick = () => {
+    if (saving) return;
     confirmBox.hidden = true;
     pending?.revert?.();
     pending = null;
-    say(sayId, '没改，还是原来的。');
+    if (active) saveDetail.focus?.({ preventScroll: true });
+    else if (initial) selectPreset(initial.name);
+    say(sayId, '');
   };
-  confirmBox.querySelector('[data-yes]').onclick = () => {
+  yes.onclick = async () => {
     const job = pending;
     confirmBox.hidden = true;
     pending = null;
-    job?.action();
+    if (job?.preset) {
+      no.disabled = yes.disabled = true;
+      confirmBox.hidden = false;
+      try {
+        if (await job.action()) confirmBox.hidden = true;
+        else pending = job;
+      } finally { no.disabled = yes.disabled = false; }
+    } else await job?.action();
   };
   const choose = async (body, statusId = sayId) => {
     if (saving) return;
     if (!setupState.qq?.installed) { say(statusId, '先装 QQ 插件。', true); return; }
     saving = saveDetail.disabled = true;
+    if (active) {
+      editorText.readOnly = true;
+      dismiss?.focus({ preventScroll: true });
+    }
     try {
       say(statusId, '正在保存……');
       const { ok, data } = await setupPost('setup/persona', { ...body, groupReply: group.value });
       if (!ok) { say(statusId, data.error || '没保存上', true); return; }
+      if (active) closeEditor(false);
       await refreshSetup();
       if (!onSaved) personaBlock(box, sayId);
-      say(onSaved ? statusId : sayId, `好，换成「${data.applied}」了。在 QQ 里发一句 /new 就生效，不行就重启 DSH。`);
+      say(sayId, data.live ? `已保存「${data.applied}」，下一条 QQ 消息生效。` : `已保存「${data.applied}」，请重启 DSH 加载。`);
       onSaved?.();
+      return true;
     } finally {
-      saving = saveDetail.disabled = false;
+      saving = saveDetail.disabled = editorText.readOnly = false;
+      if (active) saveDetail.focus?.({ preventScroll: true });
     }
   };
   const nameOf = body => body.name ? `「${choices.find(p => p.name === body.name)?.label ?? body.name}」` : '你写的这份人设';
   const switchTo = (body, statusId = sayId) => {
     if (saved && s.persona?.name && body.name === s.persona.name) {
       if (!s.persona.outdated) { say(statusId, `现在用的就是「${s.persona.label}」。`); return; }
-      ask(`把「${s.persona.label}」更新成新版吗？新版不再默认你是男生，其他不变。`, () => choose(body, statusId));
+      ask(`把「${s.persona.label}」更新成新版吗？私聊和群聊会使用同一份人设。旧版可在「我写的人设」里找回。`, () => choose(body, statusId));
       return;
     }
     if (body.own && usingOwn && body.own === s.persona?.own_id) { say(statusId, '现在用的就是这份。'); return; }
-    ask(`把TA换成${nameOf(body)}吗？${saved ? `现在用的是「${s.persona.label}」。` : ''}${keepNote}`,
+    if (body.directPrompt) {
+      ask('保存并使用这份人设吗？私聊和群聊会使用同一份，原来的版本保留。', () => choose(body, statusId));
+      return;
+    }
+    if (!saved) { ask(`使用${nameOf(body)}吗？`, () => choose(body, statusId)); return; }
+    ask(`把TA换成${nameOf(body)}吗？现在用的是「${s.persona.label}」。${keepNote}`,
       () => choose(body, statusId));
   };
-  const openEditor = (title, hint, text, opener) => {
-    if (saving) return;
-    active?.setAttribute('aria-expanded', 'false');
+  const cancelPending = () => {
+    pending?.revert?.();
+    pending = null;
+    confirmBox.hidden = true;
+  };
+  // 弹窗借用原来的二次确认按钮。暂存卡片选择和确认文案，不执行 revert，也不改变群聊设置。
+  const question = confirmBox.querySelector('[data-question]');
+  const closeEditor = (restore = true) => {
+    const opener = active;
+    if (!opener) return;
+    editor.close?.();
+    editor.hidden = true;
+    active = null;
+    opener.setAttribute('aria-expanded', 'false');
+    if (slot) {
+      slot.after(confirmBox);
+      slot.style.height = '';
+    }
+    pending = restore ? picker.pending : null;
+    confirmBox.hidden = !restore || picker.hidden;
+    question.textContent = picker.question;
+    yes.textContent = picker.yes;
+    no.hidden = picker.noHidden;
+    picker = null;
+    editorText.value = '';
+    if (preview) preview.textContent = '';
+    if (restore) opener.focus({ preventScroll: true });
+  };
+  const changed = () => editorText.value !== editorText.defaultValue;
+  const returnToPicker = () => {
+    if (saving || !active) return;
+    if (pending) { no.onclick(); return; }
+    if (!changed()) return closeEditor();
+    ask('放弃这次未保存的修改吗？', () => closeEditor());
+    yes.textContent = '放弃修改';
+    no.focus?.({ preventScroll: true });
+  };
+  if (dismiss) dismiss.onclick = returnToPicker;
+  cancelDetail.onclick = () => { if (!saving) closeEditor(); };
+  editor.oncancel = event => { event.preventDefault(); returnToPicker(); };
+  editor.onkeydown = event => {
+    // 不把 Esc 或方向键传给宿主关闭入口和日记翻页快捷键。
+    event.stopPropagation();
+    // 原生 dialog 会隔离本页，但 Tab 越界仍可能移出 DSH 的 iframe。
+    if (event.key === 'Tab') {
+      const controls = [...editor.querySelectorAll('button:enabled, textarea, summary, [tabindex="0"]')]
+        .filter(el => el.getClientRects().length);
+      const first = controls[0], last = controls.at(-1);
+      if (first && event.target === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
+    }
+    if (event.key === 'Escape' && !event.isComposing) {
+      event.preventDefault();
+      returnToPicker();
+    }
+  };
+  const outside = event => {
+    if (event.target !== editor) return false;
+    const r = editor.getBoundingClientRect();
+    return event.clientX < r.left || event.clientX >= r.right || event.clientY < r.top || event.clientY >= r.bottom;
+  };
+  let backdropDown = false;
+  editor.onpointerdown = event => { backdropDown = outside(event); };
+  editor.onclick = event => { if (backdropDown && outside(event)) returnToPicker(); };
+  editorText.oninput = () => {
+    cancelPending();
+    say(detailSayId, '');
+    if (active?.dataset.preset) saveDetail.textContent = changed() ? '另存并使用' : picker.choice;
+    cancelDetail.textContent = changed() ? '放弃修改' : '取消';
+  };
+  const openEditor = (title, hint, prompts, opener) => {
+    if (saving || active) return;
+    picker = { pending, hidden: confirmBox.hidden, question: question.textContent, yes: yes.textContent, noHidden: no.hidden };
+    pending = null;
+    if (slot) {
+      // 保留原底栏占用的高度，避免页面滑到最底部时被浏览器向上拉。
+      slot.style.height = `${confirmBox.offsetHeight}px`;
+      editor.querySelector('.persona-footer').append(confirmBox);
+    }
+    confirmBox.hidden = true;
     active = opener;
     active.setAttribute('aria-expanded', 'true');
+    const viewing = Boolean(opener.dataset.preset);
+    const picked = choices.find(p => p.name === picker.pending?.preset);
+    picker.same = picked ? picked.name === prompts.name : saved && s.persona.name === prompts.name && !s.persona.outdated;
+    picker.choice = picker.same ? '返回列表' : '选择此人设';
+    const applied = saved ? `正在使用「${s.persona.label}」。` : '';
+    const status = picked ? `已选「${picked.label}」，待确认。` : '';
     editor.querySelector('label').textContent = title;
-    editor.querySelector('[data-editor-hint]').textContent = hint;
-    editorText.value = text;
+    const caption = editor.querySelector('[data-editor-hint]');
+    caption.textContent = viewing ? (applied + status || '查看详情不会更换人设。') : hint;
+    editorText.defaultValue = editorText.value = prompts.directPrompt ?? prompts.systemPrompt ?? '';
+    if (preview) {
+      preview.hidden = !viewing;
+      preview.textContent = viewing ? editorText.value : '';
+    }
+    editorText.hidden = viewing;
+    cancelDetail.hidden = viewing;
+    cancelDetail.textContent = '取消';
+    saveDetail.textContent = viewing ? picker.choice : '保存并使用';
+    if (editDetail) {
+      editDetail.hidden = !viewing;
+      editDetail.onclick = () => {
+        editDetail.hidden = preview.hidden = true;
+        editorText.hidden = cancelDetail.hidden = false;
+        caption.textContent = hint;
+        editorText.focus({ preventScroll: true });
+      };
+    }
+    const oldGroup = prompts.groupPrompt;
+    legacy.hidden = !oldGroup || oldGroup === editorText.value + '\n\n' + s.styles.group;
+    legacy.open = false;
+    legacy.querySelector('pre').textContent = legacy.hidden ? '' : oldGroup;
+    if (!viewing && !legacy.hidden) caption.textContent = '这里显示原来的私聊内容。修改后另存为共用人设，旧版保留。';
     say(detailSayId, '');
     editor.hidden = false;
-    editorText.focus();
+    editor.showModal?.();
+    const body = editor.querySelector('.persona-body');
+    if (body) body.scrollTop = 0;
+    editorText.scrollTop = 0;
+    (viewing ? dismiss : editorText)?.focus({ preventScroll: true });
   };
-  box.querySelectorAll('[data-name]').forEach(button => { button.onclick = () => switchTo({ name: button.dataset.name }); });
+  if (s.persona?.previous) {
+    const previous = box.querySelector('[data-previous]');
+    previous.onclick = () => openEditor('正在使用的旧版提示词', '编辑后会保留为自定义人设。',
+      s.persona.previous, previous);
+  }
+  const selectPreset = name => {
+    if (saving) return;
+    const preset = choices.find(p => p.name === name);
+    if (!preset) return;
+    if (active) return;
+    const mode = group.value;
+    cancelPending();
+    group.value = mode;
+    say(sayId, '');
+    highlight(name);
+    if (saved && name === s.persona.name) {
+      switchTo({ name });
+      return;
+    }
+    // 预选只更新本地状态，焦点和滚动位置留在卡片上。
+    pending = { preset: name, action: () => choose({ name }), revert: () => {
+      highlight(selected);
+      if (saved) group.value = s.persona.group_reply ?? 'mention';
+    } };
+    confirmBox.querySelector('[data-question]').textContent = '';
+    yes.textContent = `确认使用「${preset.label}」`;
+    no.hidden = initial?.name === name;
+    confirmBox.hidden = false;
+  };
+  cards.forEach(button => { button.onclick = () => selectPreset(button.dataset.name); });
+  if (initial) selectPreset(initial.name);
   box.querySelectorAll('[data-detail]').forEach(button => {
     button.onclick = () => {
       const preset = choices[button.dataset.detail];
-      openEditor(`${preset.label} · 完整设定`, '可以直接修改。改过的内容会存进「我写的人设」，原预设也保留。',
-        preset.systemPrompt, button);
       button.dataset.preset = preset.name;
+      openEditor(`${preset.label} · 人设详情`, '修改后另存到「我写的人设」，原预设会保留。',
+        preset, button);
     };
   });
   box.querySelectorAll('[data-own-edit]').forEach(button => {
     button.onclick = () => {
       const own = owns[button.dataset.ownEdit];
-      openEditor('我写的人设', '改完点「保存并使用」。改之前那份也会留着。', own.text, button);
       button.dataset.own = own.id;
+      openEditor('我写的人设', '改完点「保存并使用」。改之前那份也会留着。', own, button);
     };
   });
   box.querySelectorAll('[data-own-use]').forEach(button => {
@@ -873,35 +1123,33 @@ function personaBlock(box, sayId, { kicker = '', onSaved } = {}) {
         const { ok, data } = await setupPost('setup/forget-own', { own: own.id });
         if (!ok) { say(sayId, data.error || '没删掉', true); return; }
         await refreshSetup();
-        personaBlock(box, sayId, { kicker, onSaved });
+        personaBlock(box, sayId, { kicker, onSaved, wizard });
         say(sayId, '删掉了。');
       });
     };
   });
-  editor.querySelector('[data-close-detail]').onclick = () => {
-    if (saving || !active) return;
-    editor.hidden = true;
-    editorText.value = '';
-    active.setAttribute('aria-expanded', 'false');
-    active.focus();
-    active = null;
-  };
   saveDetail.onclick = () => {
-    if (!active) return;
-    const text = editorText.value.trim();
-    if (!text) { say(detailSayId, '人设内容不能为空。', true); editorText.focus(); return; }
+    if (!active || saving) return;
     const preset = choices.find(p => p.name === active.dataset.preset);
+    if (preset && editorText.value === editorText.defaultValue) {
+      const same = picker.same;
+      closeEditor();
+      if (!same) selectPreset(preset.name);
+      return;
+    }
+    const directPrompt = editorText.value.trim();
+    const groupPrompt = directPrompt + '\n\n' + s.styles.group;
+    if (!directPrompt || [...groupPrompt].length > 12000) {
+      say(detailSayId, directPrompt ? '人设过长，请缩短一些。' : '请填写人设。', true);
+      return;
+    }
     const own = owns.find(o => o.id === active.dataset.own);
-    const body = preset && text === preset.systemPrompt.trim() ? { name: preset.name }
-      : own && text === own.text.trim() ? { own: own.id } : { text };
+    const body = own && editorText.value === own.directPrompt ? { own: own.id } : { directPrompt, groupPrompt };
     switchTo(body, detailSayId);
   };
-  box.querySelector('[data-own]').onclick = () => {
-    const text = box.querySelector('[data-own-text]').value.trim();
-    if (!text) { say(sayId, '先写几句。', true); return; }
-    switchTo({ text });
-  };
+  writeOwn.onclick = () => openEditor('我写的人设', '保存后可以随时回来修改。', { directPrompt: '' }, writeOwn);
   group.onchange = () => {
+    if (saving || pending?.preset) return;
     const was = group.value === 'all' ? 'mention' : 'all';
     const label = group.value === 'all' ? '每条都可能接话' : '有人 @ TA才回';
     const body = setupState.persona?.name ? { name: setupState.persona.name }
@@ -1198,6 +1446,8 @@ const NOT_SAVED_TEXT = '扫码成功了，但 QQ 插件没能把机器人信息�
   + '点「打开 QQ 机器人页面」重新扫一次；还不行就把 DSH 完全退出（右下角托盘图标也退掉）再打开，然后重扫。';
 
 function renderWizard(force = false) {
+  // 状态轮询不能在用户查看、修改或确认人设时拆掉对话框。
+  if (!force && document.getElementById('wizStep')?.querySelector?.('.persona-editor[open]')?.open) return;
   const step = wizardStep();
   // 轮询时只有状态真的变了才重画：不然刚点完的按钮、刚出来的提示、正在填的字都会被刷掉。
   // 等第一句话等太久（QQ 那边聊上了、续忆却没收到）要换成「卡住了」那一屏。
@@ -1307,7 +1557,7 @@ function renderWizard(force = false) {
   } else if (step === 'persona') {
     box.innerHTML = '<div data-persona></div>' + later;
     personaBlock(box.querySelector('[data-persona]'), 'sayWizPersona',
-      { kicker: '第 3 步 · TA的样子', onSaved: () => setTimeout(() => renderWizard(true), manual ? 0 : 900) });
+      { wizard: true, kicker: '第 3 步 · 人设', onSaved: () => setTimeout(() => renderWizard(true), manual ? 0 : 900) });
   } else if (step === 'hello' && stuck) {
     box.innerHTML = '<div class="wiz-kicker">第 4 步 · 打个招呼</div><h3>QQ 连上了，续忆还没收到</h3>'
       + '<p>你在 QQ 上已经和机器人聊过了，但续忆这边没有记下来，TA现在记不住东西。一般是续忆没加载上：</p>'

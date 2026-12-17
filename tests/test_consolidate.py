@@ -288,13 +288,9 @@ class PersonaApplyTests(unittest.TestCase):
             import yaml
             entries = yaml.safe_load((profile / "cordis.patch.yml").read_text(encoding="utf-8"))
             target = [e for e in entries if e.get("id") == "im-qqbot"][0]
-            from xuyi.personas import CHAT_STYLE, compose_prompt
-            self.assertEqual(target["config"]["directPrompt"],
-                             compose_prompt(load_persona("wenrou")["systemPrompt"]))
-            self.assertTrue(target["config"]["directPrompt"].endswith(CHAT_STYLE))
-            # 气泡：关流式、每行一条
-            self.assertIs(target["config"]["streaming"], False)
-            self.assertEqual(target["config"]["textChunkLimit"], 1)
+            self.assertEqual(target["config"]["directPrompt"], load_persona("wenrou")["systemPrompt"])
+            self.assertNotIn("streaming", target["config"])
+            self.assertNotIn("textChunkLimit", target["config"])
             self.assertEqual(target["config"]["appId"], "123")  # 其余字段不动
             self.assertTrue(P(out["backup"]).is_file())
             self.assertIn("旧人设", P(out["backup"]).read_text(encoding="utf-8"))
@@ -302,7 +298,7 @@ class PersonaApplyTests(unittest.TestCase):
     def test_users_own_persona_gets_the_same_chat_style(self):
         import tempfile, yaml
         from pathlib import Path as P
-        from xuyi.personas import CHAT_STYLE, apply_persona
+        from xuyi.personas import apply_persona
         with tempfile.TemporaryDirectory() as tmp:
             profile = P(tmp)
             (profile / "cordis.patch.yml").write_text(
@@ -311,19 +307,16 @@ class PersonaApplyTests(unittest.TestCase):
             out = apply_persona(None, profile, text="你叫阿桃，是他的大学室友。", bubbles=False)
             target = yaml.safe_load((profile / "cordis.patch.yml").read_text(encoding="utf-8"))[0]
             self.assertTrue(target["config"]["directPrompt"].startswith("你叫阿桃"))
-            self.assertTrue(target["config"]["directPrompt"].endswith(CHAT_STYLE))
+            self.assertEqual(target["config"]["directPrompt"], "你叫阿桃，是他的大学室友。")
             self.assertIs(target["config"]["streaming"], True)  # --no-bubbles 不改发送方式
             self.assertEqual(out["applied"], "我写的人设")
             with self.assertRaises(Exception):
                 apply_persona(None, profile, text="   ")
 
-    def test_chat_style_is_short_lines_and_no_markup(self):
-        from xuyi.personas import BUBBLE_CONFIG, CHAT_STYLE
-        for banned in ("续忆", "档案", "检索", "我理解你的感受", "值得注意的是", "首先"):
-            self.assertNotIn(banned, CHAT_STYLE)
-        self.assertIn("一到三条", CHAT_STYLE)   # QQ 同一条消息最多被动回复 4 条
-        self.assertIn("不加粗", CHAT_STYLE)
-        self.assertEqual(BUBBLE_CONFIG, {"streaming": False, "textChunkLimit": 1})
+    def test_custom_multiline_format_is_preserved(self):
+        from xuyi.personas import compose_prompt
+        text = "第一行\n\n**第二行**"
+        self.assertEqual(compose_prompt(text), text)
 
     def test_apply_refuses_when_qqbot_absent(self):
         import tempfile
@@ -357,13 +350,10 @@ class SuspectedPairsTests(unittest.TestCase):
 
 class ChatStyleVarietyTests(unittest.TestCase):
     def test_message_count_follows_the_moment_not_a_fixed_number(self):
-        from xuyi.personas import CHAT_STYLE
-        # 真机：规矩只写"一到三条"，模型每次都发两条。现在要求按情形变化，并给出一/二/三条的示范
-        self.assertIn("大多数时候一条就够", CHAT_STYLE)
-        self.assertIn("别连着几次都发同样的条数", CHAT_STYLE)
-        for count in ("（一条）", "（两条）", "（三条）"):
-            self.assertIn(count, CHAT_STYLE)
-        self.assertIn("一到三条", CHAT_STYLE)
+        from xuyi.personas import list_personas
+        for card in list_personas(include_prompt=True):
+            for key in ('directPrompt', 'groupPrompt'):
+                self.assertNotRegex(card[key], '每行一条|一到三条|每条.{0,6}字|别连着几次|只发口语|→')
 
 
 class ResumeExchangeTests(unittest.TestCase):

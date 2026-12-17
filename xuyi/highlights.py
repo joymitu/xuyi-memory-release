@@ -201,7 +201,10 @@ class _PreferenceFamily:
     FIX = re.compile(r"我最(?:爱|喜欢)的※不是(?P<old>[\u3400-\u9fffA-Za-z0-9·_-]{1,20})是" + VALUE + r"[。！!]?")
     QUERY_CAT = re.compile(r"最(?:爱|喜欢|讨厌)(?:的|(?:什么|啥|哪个|哪位|哪首|哪部|哪本|哪种|哪款|哪家|哪一个))"
                            r"(?P<cat>[\u3400-\u9fff]{1,6}?)(?:是|吗|么|呢|来着|啊|呀|[？?。，,]|$)")
-    CHANGE = re.compile(r"我最(?:爱|喜欢|讨厌)的?" + CAT + r"(?:改|换)(?:成|为|到)" + VALUE + r"了?[。！!]?")
+    # 「改成了栀子」的「了」不是值的一部分；「改成了不起的…」里的「了不起」要保留。
+    CHANGE = re.compile(r"我最(?:爱|喜欢|讨厌)的?" + CAT + r"(?:改|换)(?:成|为|到)(?:了(?!不起))?"
+                        + VALUE + r"了?[。！!]?")
+    RETRACT = re.compile(r"我(?:已经|现在)?(?:不再|不)喜欢" + VALUE + r"了[。！!]?")
     VERB = re.compile(r"我最(?:爱|喜欢|讨厌)(?P<verb>[喝吃玩看听用穿去])" + VALUE + r"[。！!]?")
     NEGATE_VERB = re.compile(r"我(?:不再|不)(?P<verb>[喝吃玩看听用穿去])" + VALUE + r"了?[。！!]?")
     NEGATE_BARE = re.compile(r"我戒了" + VALUE + r"[。！!]?")
@@ -245,7 +248,8 @@ class _PreferenceFamily:
                 seen.append((event, rendered))
             if conflicted or current is None:
                 continue
-            active[key] = {"属性": self._label(key), "值": current[1],
+            label = "已撤回的偏好：" + key if statements[-1][1] == "retract" else self._label(key)
+            active[key] = {"属性": label, "值": current[1],
                            "来源": current[0], "replaced": replaced,
                            "疑似": suspected[-1] if suspected and suspected[-1]["新来源"] == last[0]["event_id"] else None}
         keys = [key for key in active if target is None or key == target]
@@ -268,11 +272,27 @@ class _PreferenceFamily:
         last = None
         last_at = None
         latest = {}
+        withdrawn = {}
         seen = set()
         for event, kind, match, correction in parsed:
             key, rendered = self._record(kind, match)
             if not rendered or UNCERTAIN.search(rendered):
                 continue
+            if kind == "change" and re.fullmatch(r"啥|哪(?:个|种|部|本|款|位|首|一个)", rendered):
+                continue
+            if kind == "retract":
+                # 只认本人开头的明确原话，不能把转述拆出的分句当成撤回。必须唯一、精确命中正向偏好。
+                if not event["text"].strip().startswith(match[0].rstrip("。！!")):
+                    continue
+                keys = [k for k, value in latest.items() if value == rendered and isinstance(k, str)
+                        and k and not k.startswith(self.HATE)]
+                if len(keys) != 1:
+                    continue
+                key, rendered, correction = keys[0], "不再喜欢" + rendered, True
+                withdrawn[key] = event
+            elif kind == "super" and not key and withdrawn.get(last) is event:
+                # 「我不喜欢海苔了，我现在最喜欢的是米饼」：只在同一句里补回已明确的类别。
+                key = last
             if kind == "fix":
                 # 「不是X，是Y」：X 必须正是最近那个类别现在记着的值，否则不知道在纠正什么。
                 if last is None or latest.get(last) != self._trim(match["old"]):
@@ -294,6 +314,9 @@ class _PreferenceFamily:
             if (id(event), key, rendered) in seen:
                 continue
             seen.add((id(event), key, rendered))
+            if kind != "retract" and key in withdrawn:
+                del withdrawn[key]
+                correction = True  # 撤回不是新的最爱；之后明确说出喜好时不应报冲突。
             latest[key] = rendered
             yield event, kind, key, rendered, correction
 
@@ -370,6 +393,8 @@ class _PreferenceFamily:
         return self.CLASS_OF.get(noun or verb) if (noun or verb) else None
 
     def _parse(self, text):
+        if match := self.RETRACT.fullmatch(text):
+            return "retract", match, False
         correction = bool(self.CORRECTION.match(text))
         body = self.CORRECTION.sub("", text, count=1)
         body = self.PREFIX.sub("", body, count=1)
@@ -384,12 +409,17 @@ class _PreferenceFamily:
         return None
 
     def _record(self, kind, match):
+        if kind == "retract":
+            return HOLE, match["value"]
         if kind in ("now", "fix"):
             return HOLE, self._trim(match["value"])
         if kind == "color":
             return "颜色", self._trim(match["value"])
         if kind in ("super", "change"):
-            key = self._category(match["cat"])
+            cat = match["cat"]
+            if kind == "change":
+                cat = cat.removesuffix("又").removesuffix("已经")
+            key = self._category(cat)
             return (self.HATE + key if self._hated(match) and key != HOLE else key), self._trim(match["value"])
         if kind == "verb":
             key = self.CLASS_OF[match["verb"]]
@@ -415,7 +445,7 @@ class _AppointmentFamily:
     QUERY = re.compile(
         r"(?:有什么|啥)(?:约定|安排)"
         r"|(?:约定|安排|赴约|约会|邀约|见面|碰面)(?:[^。？！?]{0,12})?(?:吗|么|啥|什么|哪)"
-        r"|还(?:要|得)?(?:去|见|来)(?:不)?(?:吗|么)|见不见|去不去"
+        r"|还(?:要|得)?(?:去|见|来)(?:不)?(?:吗|么)|还有约[吗么]|见不见|去不去"
     )
     TIME = r"(?:(?:周|星期)[一二三四五六日天]|\d{1,2}[号日]|\d{1,2}点(?:半)?|明天|后天|今天|大后天|下?周末|下?(?:周|星期)[一二三四五六日天])"
     WHO = r"[\u3400-\u9fffA-Za-z0-9·_-]{1,10}"
@@ -427,7 +457,9 @@ class _AppointmentFamily:
     BARE_CANCEL = re.compile(r"^(?:请)?(?:取消|作废)了?[。！!]?$")
     APPOINTMENT_NOUN = re.compile(r"约定|安排|约会|邀约")
     MOVE = re.compile(r"(?:改到|改成|推迟到|提前到|延到|换到)(?:了)?(?P<new>" + TIME + r")")
-    QUERY_WHO = re.compile(r"[和跟同与](?P<who>" + WHO + r")的")
+    QUERY_WHO = re.compile(r"[和跟同与](?P<who>" + WHO + r")(?:的|还有约[吗么])")
+    ACTIVITY_MAKE = re.compile(r"(?:我)?(?P<time>" + TIME + r")[和跟与](?P<who>" + WHO + r")约好(?:了)?(?P<activity>[^，。！？?!]{1,12})[。！!]?$")
+    ACTIVITY_CANCEL = re.compile(r"(?:我)?[跟和与](?P<plan>" + WHO + r"[^，。！？?!]{1,12})的事(?:吹了|取消了|作废了)[。！!]?$")
     TENTATIVE = re.compile(r"打算|暂定|可能|大概|好像|说不定|如果|要是|再说|吧")
     NOT_A_WHO = {"时间", "空", "机会", "空余", "我", "你", "他", "她", "它", "人", "大家", "我们",
                  "定", "会", "期", "好", "了", "饭", "面"}
@@ -467,7 +499,9 @@ class _AppointmentFamily:
         for event, text in _archived_user_lines(events, superseded):
             if event["sender_id"] != peer:
                 continue
-            item = self._parse(text)
+            # 口语标准化会丢掉活动名，甚至把「阿强打球」误拆成「阿」。整句能识别时保留原文。
+            raw = event["text"].strip()
+            item = self._activity(raw) or self._parse(text)
             if item:
                 parsed.append((event, *item))
         parsed.sort(key=_by_event_time)
@@ -478,10 +512,13 @@ class _AppointmentFamily:
                 key = (fields["who"], fields["time"])
                 if key not in appts:
                     appts[key] = {"who": fields["who"], "time": fields["time"], "status": "planned",
-                                  "make": event, "last": event, "replaced": set()}
+                                  "make": event, "last": event, "replaced": set(),
+                                  "activity": fields.get("activity")}
                     order.append(key)
                 continue
             targets = [key for key in order if appts[key]["status"] in ("planned", "moved")
+                       and (not fields.get("plan") or
+                            (appts[key]["activity"] and key[0] + appts[key]["activity"] == fields["plan"]))
                        and (not fields["who"] or key[0] == fields["who"])
                        and (not fields["time"] or key[1] == fields["time"])]
             if len(targets) > 1:
@@ -508,7 +545,18 @@ class _AppointmentFamily:
         return self.covers(text)
 
     def covers(self, text):
-        return self._parse(text) is not None
+        return self._activity(text) is not None or self._parse(text) is not None
+
+    def _activity(self, text):
+        if self.TENTATIVE.search(text):
+            return None
+        activity = self.ACTIVITY_CANCEL.fullmatch(text)
+        if activity and not re.search(r"没|是否|是不是|听说", text):
+            return "cancel", {"who": None, "time": None, "plan": activity["plan"]}
+        activity = self.ACTIVITY_MAKE.fullmatch(text)
+        if activity and activity["who"] not in self.NOT_A_WHO and not re.search(r"没|取消|是否|是不是|听说", text):
+            return "make", activity.groupdict()
+        return None
 
     def _parse(self, text):
         if self.TENTATIVE.search(text):

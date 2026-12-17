@@ -23,10 +23,10 @@ class OwnPersonaTests(unittest.TestCase):
         (self.profile / "cordis.patch.yml").write_text(OTHER, encoding="utf-8")
         self.db = str(self.profile / "m.sqlite")
 
-    def cli(self, *args):
+    def cli(self, *args, payload=None):
         env = {**os.environ, "PYTHONUTF8": "1"}
         out = subprocess.run([sys.executable, "-m", "xuyi", "--db", self.db, *args],
-                             capture_output=True, cwd=ROOT, env=env, timeout=60)
+                             input=payload, capture_output=True, cwd=ROOT, env=env, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr.decode("utf-8", "replace"))
         return json.loads(out.stdout.decode("utf-8"))
 
@@ -73,6 +73,38 @@ class OwnPersonaTests(unittest.TestCase):
         self.assertEqual(own[0]["text"], "你叫小满，是我的同桌。")   # 最近用的排前面
         self.assertEqual(self.cli("persona", "--forget-own", own[1]["id"])["forgotten"], 1)
         self.assertEqual([o["text"] for o in self.state()["own"]], ["你叫小满，是我的同桌。"])
+
+    def test_full_prompts_round_trip_after_switch_and_group_only_edits(self):
+        import yaml
+        from xuyi.personas import load_persona, prompt_pair
+        expected = prompt_pair(load_persona("gaoleng")["systemPrompt"])
+        preset = next(x for x in self.state()["presets"] if x["name"] == "gaoleng")
+        self.assertEqual({k: preset[k] for k in expected}, expected)
+        ids = []
+        for pair in [dict(expected, groupPrompt="只在群里说这句。"),
+                     {"directPrompt": " 私聊原文\n不加默认聊天规则。\n", "groupPrompt": "独立群聊原文"}]:
+            result = self.cli("persona", "--prompts", "--apply", "--create", "--profile", str(self.profile),
+                              payload=json.dumps(pair).encode())
+            state = self.state()
+            self.assertIsNone(state["persona"]["name"])
+            self.assertEqual(state["persona"]["own_id"], result["own_id"])
+            ids.append(result["own_id"])
+            self.assertEqual({k: state["own"][0][k] for k in pair}, pair)
+            self.cli("persona", "deepseek", "--apply", "--profile", str(self.profile))
+            self.cli("persona", "--own", ids[-1], "--apply", "--profile", str(self.profile))
+            config = yaml.safe_load((self.profile / "cordis.patch.yml").read_text())[-1]["config"]
+            self.assertEqual({k: config[k] for k in pair}, pair)
+        self.assertNotEqual(*ids)
+        self.assertEqual(len(self.state()["own"]), 2)
+
+    def test_legacy_saved_text_without_pair_still_opens(self):
+        from xuyi.personas import OWN_SCHEMA, prompt_pair
+        with Store(self.db) as store:
+            store.db.execute(OWN_SCHEMA)
+            store.db.execute("INSERT INTO own_personas VALUES(?,?,?,?)", ("test", MINE, "a", "a"))
+            old = list_own(store)[0]
+            for key, value in prompt_pair(MINE).items():
+                self.assertEqual(old[key], value)
 
     def test_body_drops_the_chat_rules(self):
         from xuyi.personas import compose_prompt

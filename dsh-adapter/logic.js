@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,10 +16,12 @@ const groupBudget = 700;   // 群里一次最多递这么多字节（大约两�
 const defaultAutoDeadline = process.platform === 'win32' ? 900 : 450;
 const writeWait = 1500;
 const snapshotBudget = 800;
+// 固定的会话规矩也覆盖旧版和自定义人设；不能把一次检索未命中说成用户从没讲过。
+export const recallMissHint = '自身经历以实际身份或明确角色设定为准。回忆以对话和可靠记录为准，没查到不等于对方没说过，缺少依据时不猜测。';
 // Keep in sync with the family QUERY regexes in xuyi/highlights.py: name, preference, appointment.
 // Diet (allergies/restrictions) fires on any eating or drinking turn; mirrors _DietFamily.QUERY.
 const dietQuestion = /过敏|忌口|(?:能|可以)不?(?:能)?(?:吃|喝)|不能(?:吃|喝)|(?:吃|喝)(?:点|些)?(?:什么|啥)|推荐.{0,6}(?:吃|喝|菜|外卖|餐|饭|零食|水果|甜品)|外卖|(?:早|午|晚)(?:饭|餐)|早点|夜宵|做(?:什么|啥)菜|(?:买|挑|选|点|订)(?:点|些|个|杯|份)?.{0,4}(?:水果|零食|吃的|喝的|甜品|蛋糕|奶茶|饮料|咖啡|夜宵)|想吃(?:东西|点)/;
-const memoryQuestion = /叫(?:我)?(?:什么|啥|哪个)|(?:名字|昵称|称呼)(?:是)?(?:什么|啥|哪个)|记得.*(?:名字|昵称|称呼)|(?:怎么|如何)(?:叫|称呼)我|最(?:爱|喜欢|讨厌)(?:[^。？！?]*?)?(?:什么|啥)|(?:爱|喜欢|讨厌)(?:[喝吃玩看听用穿去])(?:[^。？！?]{0,6})?(?:什么|啥)|还(?:在|再)?(?:[喝吃玩用去])(?:[^。？！?]{0,8})?(?:吗|么)|戒了(?:吗|没有)|(?:有什么|啥)(?:约定|安排|计划)|(?:约定|安排|赴约|约会|邀约|见面|碰面)(?:[^。？！?]{0,12})?(?:吗|么|啥|什么|哪)|还(?:要|得)?(?:去|见|来)(?:不)?(?:吗|么)|见不见|去不去|(?:最近|接下来)?(?:有什么|啥)(?:打算|计划)|(?:要|想|打算|准备)(?:做|干|办)的?什么(?:来着)?|准备得?(?:怎么样|如何|咋样)|我(?:今天|昨天|这几天|最近)?(?:心情|感觉)(?:怎么样|如何|咋样)|我(?:开不开心|难不难过|累不累|烦不烦)|你还?记得我(?:今天|昨天)?(?:心情|感觉|状态)吗|最(?:爱|喜欢|讨厌)[^。？！?，,]{0,8}?(?:是谁|是哪|哪(?:个|位|首|部|本|种|款|家|样|一))|最(?:爱|喜欢|讨厌)的[^。？！?，,]{1,6}是\s*[？?]|(?:记得|知道|猜猜?)[^。？！?，,]{0,4}最(?:爱|喜欢|讨厌)的?[^。？！?，,]{1,8}?(?:吗|么|没|不)|我(?:平时)?(?:爱|喜欢)(?:什么|啥|哪个|哪种)(?:饮料|饮品|食物|零食|水果|游戏|电影|音乐|歌|书|颜色|运动|花|动物|季节|歌手|明星|城市|菜|电视剧|剧|动漫)/;
+const memoryQuestion = /叫(?:我)?(?:什么|啥|哪个)|(?:名字|昵称|称呼)(?:是)?(?:什么|啥|哪个)|记得.*(?:名字|昵称|称呼)|(?:怎么|如何)(?:叫|称呼)我|最(?:爱|喜欢|讨厌)(?:[^。？！?]*?)?(?:什么|啥)|(?:爱|喜欢|讨厌)(?:[喝吃玩看听用穿去])(?:[^。？！?]{0,6})?(?:什么|啥)|还(?:在|再)?(?:[喝吃玩用去])(?:[^。？！?]{0,8})?(?:吗|么)|戒了(?:吗|没有)|(?:有什么|啥)(?:约定|安排|计划)|(?:约定|安排|赴约|约会|邀约|见面|碰面)(?:[^。？！?]{0,12})?(?:吗|么|啥|什么|哪)|还(?:要|得)?(?:去|见|来)(?:不)?(?:吗|么)|还有约[吗么]|见不见|去不去|(?:最近|接下来)?(?:有什么|啥)(?:打算|计划)|(?:要|想|打算|准备)(?:做|干|办)的?什么(?:来着)?|准备得?(?:怎么样|如何|咋样)|我(?:今天|昨天|这几天|最近)?(?:心情|感觉)(?:怎么样|如何|咋样)|我(?:开不开心|难不难过|累不累|烦不烦)|你还?记得我(?:今天|昨天)?(?:心情|感觉|状态)吗|最(?:爱|喜欢|讨厌)[^。？！?，,]{0,8}?(?:是谁|是哪|哪(?:个|位|首|部|本|种|款|家|样|一))|最(?:爱|喜欢|讨厌)的[^。？！?，,]{1,6}是\s*[？?]|(?:记得|知道|猜猜?)[^。？！?，,]{0,4}最(?:爱|喜欢|讨厌)的?[^。？！?，,]{1,8}?(?:吗|么|没|不)|我(?:平时)?(?:爱|喜欢)(?:什么|啥|哪个|哪种)(?:饮料|饮品|食物|零食|水果|游戏|电影|音乐|歌|书|颜色|运动|花|动物|季节|歌手|明星|城市|菜|电视剧|剧|动漫)/;
 const nameChange = /别叫|不要叫|改叫|改名|取个名字|起个名字/;
 
 // 和 Python 侧家族问句（xuyi/highlights.py 各 QUERY）要一起改：这里不放行，自动召回就不会发生。
@@ -63,35 +65,6 @@ function userText(message, acceptAny = false) {
   if (Array.from(query).length > 120 || nameChange.test(query)) return '';
   return acceptAny ? query
     : (isMemoryQuestion(query) || isAboutMe(query) || isAboutHer(query) ? query : '');
-}
-
-// How many chat bubbles to send this turn. Language models are poor dice: left alone they settle on
-// one habit (real chat: "两条" every time). So the adapter rolls it — shaped by how much the other
-// person said and how worked up they are — and hands the result to the model as a one-line hint.
-export function pickBubbleCount(text, recent = [], random = Math.random) {
-  const clean = String(text ?? '').replace(/\[[^\]]*\]/g, '').replace(/\s+/g, '');
-  const length = Array.from(clean).length;
-  let weights = length <= 3 ? [0.72, 0.24, 0.04]
-    : length <= 10 ? [0.5, 0.4, 0.1]
-    : length <= 30 ? [0.36, 0.44, 0.2]
-    : [0.26, 0.44, 0.3];
-  if (/[！!]|哈哈|啊啊|救命|离谱|绝了|气死|烦死/.test(clean)) {
-    weights = [Math.max(0.02, weights[0] - 0.1), weights[1], weights[2] + 0.1];
-  }
-  const last = recent.at(-1);
-  if (recent.length >= 2 && last === recent.at(-2)) weights[last - 1] = 0;   // never three times running
-  const total = weights.reduce((sum, w) => sum + w, 0);
-  let roll = random() * total;
-  for (let i = 0; i < weights.length; i++) {
-    roll -= weights[i];
-    if (roll < 0 && weights[i] > 0) return i + 1;
-  }
-  return weights.findLastIndex(w => w > 0) + 1;
-}
-
-export function bubbleHint(count) {
-  const words = { 1: '这一轮只发一条', 2: '这一轮发两条', 3: '这一轮发三条' };
-  return `${words[count]}，每条一行。对方问的事要是一条说不清，就按需要来。`;
 }
 
 function checkedContext(result, budget) {
@@ -262,8 +235,8 @@ export function venvPython(projectDir, platform = process.platform) {
 
 // DSH 安装时自带一份 Python（runtime.json 里的 "python"），放在用户主目录的 .dsh 下。
 // Windows 使用 python.exe，macOS 使用 bin/python3。
-export function dshPython(home = homedir(), platform = process.platform) {
-  const base = join(home, '.dsh', 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python');
+export function dshPython(home = homedir(), platform = process.platform, root = join(home, '.dsh')) {
+  const base = join(root, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python');
   return platform === 'win32' ? join(base, 'python.exe') : join(base, 'bin', 'python3');
 }
 
@@ -287,8 +260,11 @@ export function resolveRuntime(config = {}, { env = process.env, home = homedir(
   const explicit = [config.projectDir, env.XUYI_PROJECT_DIR].filter(dir => typeof dir === 'string' && dir.trim())
     .find(dir => exists(venvPython(resolve(dir), platform)));
   if (!explicit && exists(join(codeDir, 'xuyi', '__init__.py'))) {
+    const root = env.DSH_HOME?.trim();
+    const bundled = root ? [dshPython(home, platform, resolve(root)), dshPython(home, platform)]
+      : [dshPython(home, platform)];
     const python = [config.python, env.XUYI_PYTHON].find(p => typeof p === 'string' && p.trim())
-      ?? (exists(dshPython(home, platform)) ? dshPython(home, platform) : null);
+      ?? bundled.find(path => exists(path)) ?? null;
     // 数据接着用原来的：以前在开发目录里聊的，档案在那儿，换成包里的核心也不能「忘了」。
     const earlier = found && exists(join(resolve(found), 'data', 'dsh-qq.sqlite')) ? join(resolve(found), 'data') : null;
     const dataDir = resolve(config.dataDir ?? earlier ?? join(home, '.xuyi', 'data'));
@@ -347,7 +323,7 @@ export function fallbackInterpreter(projectDir, platform = process.platform, rea
 function run(python, env, cwd, dbPath, args, input, signal) {
   return new Promise((accept, reject) => {
     const child = execFile(python, ['-m', 'xuyi', '--db', dbPath, ...args],
-      { cwd, env, timeout: 15000, maxBuffer: 256 * 1024, signal }, (error, stdout, stderr) => {
+      { cwd, env, timeout: 15000, maxBuffer: args[0] === 'setup-state' ? 8 * 1024 * 1024 : 256 * 1024, signal }, (error, stdout, stderr) => {
         if (error) return reject(Object.assign(error, { stderrText: stderr }));
         try { accept(JSON.parse(stdout)); }
         catch { reject(Object.assign(new Error('续忆本地进程返回格式无效'), { format: true })); }
@@ -867,6 +843,12 @@ export function createSetup({ profileDir, getPluginManager, core, prefsPath, pre
         if (!/^[0-9a-f]{12}$/.test(body.own)) throw new Error('人设编号不对');
         return core(['persona', '--own', body.own, ...tail]);
       }
+      if (body?.directPrompt !== undefined || body?.groupPrompt !== undefined) {
+        const { directPrompt, groupPrompt } = body;
+        if (![directPrompt, groupPrompt].every(t => typeof t === 'string' && t.trim() && [...t].length <= 12000))
+          throw new Error('私聊和群聊提示词各需 1 到 12000 字');
+        return core(['persona', '--prompts', ...tail], JSON.stringify({ directPrompt, groupPrompt }));
+      }
       const text = typeof body?.text === 'string' ? body.text.trim() : '';
       if (!text || text.length > 4000) throw new Error('人设要写 1 到 4000 字');
       const folder = mkdtempSync(join(tmpdir(), 'xuyi-persona-'));
@@ -1137,7 +1119,10 @@ export async function readSessionEvents(persistence, sessionId, signal) {
   let handle;
   try { handle = await persistence.open(sessionId, 'read', { signal }); }
   catch { return null; }   // 对话文件不在了（被删了、或从没写过盘）
-  try { return (await handle.read(0, Number.MAX_SAFE_INTEGER, { signal }))?.events ?? []; }
+  try {
+    const result = await handle.read(0, Number.MAX_SAFE_INTEGER, { signal });
+    return Array.isArray(result?.events) ? result.events : null;
+  }
   finally { try { await handle.close(); } catch { /* 只读句柄，关不上也不影响 */ } }
 }
 
@@ -1150,10 +1135,14 @@ export function createHistory({ prefsFile, getPersistence, core, serial = run =>
     if (typeof persistence?.open !== 'function') return null;
     const mapping = readJson(prefsFile)?.sessionIds;
     if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return { rows: [], sessions: 0 };
+    // 和实时入档一样，归属不唯一的对话不能写进任何一个联系人的档案。
+    const counts = new Map();
+    for (const id of Object.values(mapping)) counts.set(id, (counts.get(id) ?? 0) + 1);
     const rows = [];
     let sessions = 0;
     for (const [key, sessionId] of Object.entries(mapping)) {
       if (typeof sessionId !== 'string' || !sessionId || (onlySession && sessionId !== onlySession)) continue;
+      if (counts.get(sessionId) !== 1) continue;
       const scope = scopeOfKey(key);
       if (!scope) continue;
       const events = await readSessionEvents(persistence, sessionId, signal);
@@ -1203,14 +1192,26 @@ export function createHistory({ prefsFile, getPersistence, core, serial = run =>
   }
 
   // 自动换对话之前：把这一个对话里还没入档的补进去。补不进去就抛错，调用方不换。
-  async function settle(sessionId) {
-    const found = await collect(sessionId);
-    if (!found) throw new Error('读不到 DSH 的对话记录');
-    if (!found.rows.length) return 0;
-    const { known } = await core(['known', '-'], JSON.stringify(found.rows.map(row => [row.scope, row.event_id])));
-    if (known >= found.rows.length) return 0;
+  async function settle(sessionId, key) {
+    // 批量扫描可以跳过读不到的对话；换新不能把它当作空对话，也不能替别的好友补档。
+    const scope = scopeOfKey(key);
+    const checkOwner = () => {
+      if (scope?.kind !== 'c2c' || resolvePeer(prefsFile, sessionId) !== scope.hash)
+        throw new Error('无法确认旧对话归属');
+    };
+    checkOwner();
+    const events = await readSessionEvents(getPersistence?.(), sessionId, signal);
+    if (!events) throw new Error('读不到 DSH 的对话记录');
+    checkOwner();
+    const rows = historyRows(scope, sessionId, events);
+    if (!rows.length) return 0;
+    const { known } = await core(['known', '-'], JSON.stringify(rows.map(row => [row.scope, row.event_id])));
+    checkOwner();
+    if (known >= rows.length) return 0;
     cached = null;
-    return ingest(found.rows);
+    const inserted = await ingest(rows);
+    checkOwner();
+    return inserted;
   }
 
   return { scan, importAll, settle, collect };
@@ -1265,7 +1266,7 @@ export function createBoardRoute(getBoard, setup = null, updater = null, history
       if (req.headers['x-xuyi-setup'] !== '1') return reply(403, '缺少引导请求头');
       if (!/^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type'] ?? ''))) return reply(415, '要 JSON');
       try {
-        const body = JSON.parse((await readBody(req)) || '{}');
+        const body = JSON.parse((await readBody(req, 192 * 1024)) || '{}');
         const action = rest === '/setup/persona' ? setup.persona(body)
           : rest === '/setup/forget-own' ? setup.forgetOwn(body)
           : rest === '/setup/diary-hour' ? setup.diaryHour(body) : setup.installQq();
@@ -1313,6 +1314,51 @@ export function createBoardRoute(getBoard, setup = null, updater = null, history
   };
 }
 
+// 续忆保存后才启用。配置变化才重读，旧外壳或读不到时沿用 QQ 结果。
+// 缓存保存在外壳，替换 logic.js 时仍对同一会话生效。
+export function livePersona({ state, profileDir, prefs, core }) {
+  const file = join(profileDir, 'cordis.patch.yml');
+  function stamp() {
+    try {
+      const st = statSync(file, { bigint: true });
+      return [st.ino, st.ctimeNs, st.mtimeNs, st.size].join(':');
+    } catch { return null; }
+  }
+  async function refresh() {
+    const version = stamp();
+    if (!version) return null;
+    if (state.personaCache?.version === version) return state.personaCache.pair;
+    const pair = await core(['persona-current', '--profile', profileDir]);
+    if (stamp() !== version) return null;
+    state.personaCache = { version, pair };
+    return pair;
+  }
+  async function saved() {
+    state.personaActive = true;
+    state.personaCache = null;
+    try {
+      const pair = await refresh();
+      return Boolean(state.personaHook && pair?.directPrompt && pair?.groupPrompt);
+    } catch { return false; }
+  }
+  async function applyLivePersona(assembled, agent) {
+    if (!state.personaActive || !agent?.id || !Array.isArray(assembled?.sections)) return assembled;
+    const scope = resolveScope(prefs, agent.id);
+    if (!scope) return assembled;
+    const pair = await refresh();
+    const text = scope.kind === 'group' ? pair?.groupPrompt : pair?.directPrompt;
+    if (typeof text !== 'string' || !text.trim()) return assembled;
+    const name = 'qqbot:scope-prompt';
+    const existing = assembled.sections.find(section => section.name === name);
+    if (existing?.text === text) return assembled;
+    const sections = existing
+      ? assembled.sections.map(section => section.name === name ? { ...section, text } : section)
+      : [...assembled.sections, { name, order: 90, text }];
+    return { ...assembled, sections };
+  }
+  return { saved, applyLivePersona };
+}
+
 export function create(ctx, config = {}, host) {
   const { runtime, dbPath, prefs, peerOf, routeFile, lifetime, state, warn } = host;
   const scopeOf = id => {
@@ -1321,15 +1367,21 @@ export function create(ctx, config = {}, host) {
     return (found.kind === 'group' ? 'qq:group:' : 'qq:c2c:') + found.hash;
   };
   const autoDeadline = Number.isFinite(config.autoDeadline) ? config.autoDeadline : defaultAutoDeadline;
-  const random = typeof config.bubbleRandom === 'function' ? config.bubbleRandom : Math.random;
-  // 条数掷出来后保持几轮再重掷。DSH 只要提示和上一轮不同，就往对话里追加一整份新提示（约 220 字，
-  // 旧的不删、以后每次都重发）；每轮重掷时这类提示占了发给模型文字的八成，长对话因此涨得飞快。
-  const bubbleHold = Number.isInteger(config.bubbleHold) ? Math.min(50, Math.max(1, config.bubbleHold)) : 8;
   const board = config.diary === false ? null : boardManager(runtime, dbPath);
-  const setup = board ? createSetup({ profileDir: resolve(config.profileDir ?? profileDirOf()), prefsPath: prefs,
+  const profileDir = resolve(config.profileDir ?? profileDirOf());
+  const core = (args, input) => callCore(runtime, dbPath, args, input, lifetime.signal);
+  const live = livePersona({ state, profileDir, prefs, core });
+  const setup = board ? createSetup({ profileDir, prefsPath: prefs,
     prepareState: () => prepareStateOf(runtime),
     getPluginManager: () => { try { return ctx.get?.('pluginManager'); } catch { return undefined; } },
-    core: args => callCore(runtime, dbPath, args, undefined, lifetime.signal) }) : null;
+    core: async (args, input) => {
+      const result = await core(args, input);
+      if (args[0] === 'persona' && args.includes('--apply') && result.applied) {
+        result.live = await live.saved();
+        result['提示'] = result.live ? '下一条 QQ 消息生效' : '已保存，请重启 DSH 加载';
+      }
+      return result;
+    } }) : null;
   // 外壳的指纹在 DSH 启动、行为文件第一次创建时记下；之后换新的行为文件沿用这一份，用来判断更新后要不要重启。
   if (state && !state.bootShell) { try { state.bootShell = shellFingerprint(); } catch { state.bootShell = null; } }
   const updater = config.updateCheck === false || runtime.mode !== 'packaged' ? null : createUpdater({
@@ -1434,32 +1486,6 @@ export function create(ctx, config = {}, host) {
     }).finally(() => { state.queueSize -= taken.length; });
   }
 
-  function bubbleText(agent) {
-    const turn = state.turns.get(agent?.id);
-    return turn?.bubbles && !lifetime.signal.aborted && scopeOf(agent.id) === turn.peer ? bubbleHint(turn.bubbles) : '';
-  }
-
-  async function bubblePreStep({ agent, messages }, next) {
-    const decision = await next();
-    const turn = state.turns.get(agent?.id);
-    if (decision.kind !== 'enter' || !turn || turn.bubbles || lifetime.signal.aborted) return decision;
-    const mine = (messages ?? []).filter(message => message?.source?.kind === 'user').at(-1);
-    const text = Array.isArray(mine?.content)
-      ? mine.content.filter(block => block?.type === 'text').map(block => block.text).join('\n') : '';
-    state.held ??= new Map();
-    const held = state.held.get(agent.id);
-    if (held && held.left > 0) {
-      held.left--;
-      turn.bubbles = held.count;
-      return decision;
-    }
-    const recent = state.picked.get(agent.id) ?? [];
-    turn.bubbles = pickBubbleCount(text, recent, random);
-    state.picked.set(agent.id, [...recent, turn.bubbles].slice(-4));
-    state.held.set(agent.id, { count: turn.bubbles, left: bubbleHold - 1 });
-    return decision;
-  }
-
   function recallText(agent) {
     const turn = state.turns.get(agent?.id);
     if (!turn?.autoContext || lifetime.signal.aborted || scopeOf(agent.id) !== turn.peer) return '';
@@ -1561,7 +1587,7 @@ export function create(ctx, config = {}, host) {
       if (state.turns.get(sessionId) !== turn || scopeOf(sessionId) !== scope || signal.aborted) return '会话已切换或查询已取消。';
       const result = await toolRecall(runtime, dbPath, scope, toolBudget, query, signal, turn.speaker);
       if (state.turns.get(sessionId) !== turn || scopeOf(sessionId) !== scope || signal.aborted) return '会话已切换或查询已取消。';
-      return checkedContext(result, toolBudget) || '这次查询没有找到可用原文。';
+      return checkedContext(result, toolBudget) || `这次查询没有找到可用原文。${recallMissHint}`;
     } catch {
       return '续忆查询暂时不可用。';
     }
@@ -1573,14 +1599,14 @@ export function create(ctx, config = {}, host) {
   async function shouldStartFresh(info) {
     if (lifetime.signal.aborted || !lengths?.shouldStartFresh(info)) return false;
     try {
-      await history.settle(info.sessionId);
+      await history.settle(info.sessionId, info.key);
       return !lifetime.signal.aborted;
-    } catch (error) {
-      warn(`续忆没能先把旧对话补进档案，这次不换新对话：${String(error?.message ?? error).slice(0, 200)}`);
+    } catch {
+      warn('续忆没能先把旧对话补进档案，这次不换新对话。');
       return false;
     }
   }
 
-  return { start, dispose, handleRoute, onSessionEvent, shouldStartFresh, bubbleText, bubblePreStep,
+  return { start, dispose, handleRoute, onSessionEvent, shouldStartFresh, applyLivePersona: live.applyLivePersona,
     recallText, recallPreStep, isPrivatePeer, toolExecute, tickClock };
 }

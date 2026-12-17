@@ -56,13 +56,16 @@ def main():
     board_command.add_argument('--announce',action='store_true',help='启动后输出一行 JSON（url、token），给 DSH 适配器读')
     board_command.add_argument('--parent-pid',type=int,help='这个进程退出时看板跟着退出（DSH 托管时用）')
     commands.add_parser('personas',help='列出内置人设预设')
+    current=commands.add_parser('persona-current',help='读取 QQ 人设，不打开记忆档案')
+    current.add_argument('--profile',required=True)
     persona_command=commands.add_parser('persona',help='打印人设预设全文（可粘贴进宿主人设配置）')
     persona_command.add_argument('name',nargs='?',help='预设名；用自己写的人设时省略，改用 --file')
     persona_command.add_argument('--file',help='自己写的人设文本文件（UTF-8）')
+    persona_command.add_argument('--prompts', action='store_true', help='从标准输入读取私聊和群聊完整提示词')
     persona_command.add_argument('--own',help='用「我写的人设」里存过的那份（编号见 setup-state）')
     persona_command.add_argument('--forget-own',help='从「我写的人设」里删掉一份（不影响正在用的人设）')
     persona_command.add_argument('--apply',action='store_true',help='直接写进宿主 QQ 配置（先自动备份）')
-    persona_command.add_argument('--no-bubbles',action='store_true',help='不改发送方式（保持一整条、流式）')
+    persona_command.add_argument('--no-bubbles',action='store_true',help='兼容旧版，保存人设始终保留发送设置')
     persona_command.add_argument('--profile',default=str(Path.home()/'.dsh/profiles/desktop'))
     persona_command.add_argument('--create',action='store_true',help='补丁里还没有 QQ 配置条目时新建一条（QQ 插件已装、未扫码时用）')
     persona_command.add_argument('--group-reply',choices=('mention','all'),help='群里怎么回：mention 只在 @ 她时回；all 每条都回（不填就不改）')
@@ -94,6 +97,11 @@ def main():
     setup_command.add_argument('--persona',help='顺便套用的人设预设名')
     setup_command.add_argument('--yes',action='store_true',help='不提问（给脚本用）')
     args=parser.parse_args()
+    if args.command=='persona-current':
+        from .board_bridge import find_persona
+        found=find_persona(args.profile) or {}
+        print(json.dumps({'directPrompt':found.get('text'), 'groupPrompt':found.get('groupPrompt')},ensure_ascii=False))
+        return 0
     if args.command=='prepare':
         # 不碰记忆档案（不打开 --db）：只装依赖、下模型。
         from . import prepare as preparing
@@ -177,15 +185,15 @@ def main():
                 from .personas import list_personas
                 result=list_personas()
             elif args.command=='setup-state':
-                from .personas import list_personas, persona_status
+                from .personas import list_personas, persona_status, GROUP_STYLE
                 from .board_bridge import DIARY_HOURS, diary_hour
                 from .carry import health
                 from .personas import list_own, keep_current_own, qq_saved_at
                 status=persona_status(args.profile)
                 # 现在用着自己写的人设：先存进「我写的人设」，页面上标「正在用」，以后换走也不丢。
-                status['own_id']=keep_current_own(store,args.profile)
+                status['own_id']=keep_current_own(store,args.profile) if status['name'] is None else None
                 result={'persona':status,'presets':list_personas(include_prompt=True),
-                        'own':list_own(store),
+                        'own':list_own(store), 'styles':{'direct':'','group':GROUP_STYLE},
                         'diary_hour':diary_hour(args.db),'diary_hours':list(DIARY_HOURS),
                         'health':health(store),
                         # 引导卡在「正在连上机器人」时分情况提示：QQ 凭据存进 DSH 设置了没有（只给时间，不给内容）
@@ -207,25 +215,31 @@ def main():
                 result={'diary_hour':diary_hour(args.db)}
             elif args.command=='persona':
                 from .personas import (load_persona, apply_persona, compose_prompt, save_own, load_own,
-                                       forget_own, keep_current_own)
+                                       forget_own, keep_current_own, own_prompts, checked_pair, persona_body)
+                pair = None
                 if args.forget_own:
                     result={'forgotten':forget_own(store,args.forget_own)}
-                elif sum(map(bool,(args.name,args.file,args.own)))!=1:
-                    raise MemoryError('请给一个预设名，或用 --file / --own 指定自己写的人设（三选一）')
+                elif sum(map(bool,(args.name,args.file,args.own,args.prompts)))!=1:
+                    raise MemoryError('请选择一个预设名、--file、--own 或 --prompts')
+                elif args.prompts:
+                    pair = checked_pair(json.load(sys.stdin))
+                    text = persona_body(pair["directPrompt"]) or pair["directPrompt"]
                 else:
+                    if args.own:
+                        pair = own_prompts(store,args.own)
                     text=Path(args.file).read_text(encoding='utf-8') if args.file else (load_own(store,args.own) if args.own else None)
                 if args.forget_own:
                     pass
                 elif args.apply:
                     # 换之前先把现在用着的自己写的人设存好，换成预设也不会丢。
                     keep_current_own(store,args.profile)
-                    result=apply_persona(args.name,args.profile,text=text,bubbles=not args.no_bubbles,create=args.create,group_reply=args.group_reply)
+                    result=apply_persona(args.name,args.profile,text=text,create=args.create,group_reply=args.group_reply,prompts=pair)
                     if text is not None:
-                        result['own_id']=save_own(store,text,used=True)
+                        result['own_id']=save_own(store,text,used=True,prompts=pair)
                     result['提示']='重启 DeepSeek Harness 后生效'
                 else:
                     data=load_persona(args.name) if args.name else {'label':'我写的人设','systemPrompt':text}
-                    result=dict(data,directPrompt=compose_prompt(data['systemPrompt']))
+                    result=dict(data, **pair) if pair else dict(data,directPrompt=compose_prompt(data['systemPrompt']))
             elif args.command=='stats':
                 from .stats import stats
                 result=stats(store,args.scope)

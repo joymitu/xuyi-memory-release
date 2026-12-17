@@ -1,9 +1,9 @@
-"""她自己的喜好前后一致：问「你最喜欢什么零食」时，把她以前对同一问题的回答递给她。"""
+"""她自己的喜好仅供参考：问「你最喜欢什么零食」时，把她以前对同一问题的回答递给她。"""
 import unittest
 
 from test_preference_phrasing import SCOPE
 from test_round4_wording import WordingBase
-from xuyi.personas import CHAT_STYLE, GROUP_STYLE
+from xuyi.personas import compose_prompt, compose_group_prompt, GROUP_STYLE
 from xuyi.retrieval import Retriever
 
 
@@ -20,7 +20,8 @@ class HerTasteTests(WordingBase):
         self.asked_before('你最喜欢吃什么零食呀', '薯片吧')
         context = self.auto('你最喜欢什么零食？')
         self.assertIn('薯片吧', context)
-        self.assertIn('说法要和它一致', context)
+        self.assertIn('仅供参考，别把旧回答当成真实经历或固定喜好', context)
+        self.assertNotIn('说法要和它一致', context)
 
     def test_the_users_own_favourite_is_not_handed_to_her(self):
         self.chat('我最喜欢的零食是辣条。')
@@ -47,9 +48,10 @@ class HerTasteTests(WordingBase):
         self.asked_before('你最喜欢吃什么零食呀', '薯片吧')
         self.assertIn('薯片吧', self.look('你最喜欢什么零食？'))
 
-    def test_chat_rules_ask_for_consistency(self):
-        self.assertIn("前后要一致", CHAT_STYLE)
-        self.assertIn("前后要一致", GROUP_STYLE)
+    def test_custom_taste_is_preserved(self):
+        text = "你偏爱晴天，也喜欢漫长的雨季。"
+        self.assertEqual(compose_prompt(text), text)
+        self.assertEqual(compose_group_prompt(text), text + "\n\n" + GROUP_STYLE)
 
 
 if __name__ == '__main__':

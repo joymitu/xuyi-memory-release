@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installRhythm, typingDelay } from './rhythm.js';
 import { installRotation } from './rotate.js';
-import { apply, archiveEvent, archiveGroupEvents, bubbleHint, createHistory, createLogicLoader, dshPython, fallbackInterpreter, findProjectDir, logicFileOf, loadSessionManager, notePrompt, onDispose, createLengthTracker, promptTokensOf, noteScopeKey, parseDiary, parseGroupLines, parseNoteLines, pickBubbleCount, recordFailure, resolveNoteRoute, resolvePeer, resolveRuntime, resolveScope, startBoardNotes, sweepBoardNotes, venvPython } from './index.js';
+import { apply, archiveEvent, archiveGroupEvents, createHistory, createLogicLoader, dshPython, fallbackInterpreter, findProjectDir, logicFileOf, loadSessionManager, notePrompt, onDispose, createLengthTracker, promptTokensOf, noteScopeKey, parseDiary, parseGroupLines, parseNoteLines, recordFailure, resolveNoteRoute, resolvePeer, resolveRuntime, resolveScope, startBoardNotes, sweepBoardNotes, venvPython } from './index.js';
 
 test('official mapping gates private chats and carries identity over a new session', t => {
   const folder = mkdtempSync(join(tmpdir(), 'xuyi-dsh-'));
@@ -143,6 +143,11 @@ test('automatic recall uses the current private turn, falls silent on misses and
   assert.equal(contextFor('new'), '');
   assert.equal(await prepare('new', '我的猫以前叫甲号吗？'), '');
   assert.match(await call('new', '我的猫以前叫甲号吗？'), /甲号/);
+});
+
+test('a colloquial appointment question triggers recall', async () => {
+  const { isMemoryQuestion } = await import('./logic.js');
+  assert.equal(isMemoryQuestion('我和阿强还有约吗？'), true);
 });
 
 test('automatic recall covers preference and appointment questions', async t => {
@@ -467,6 +472,57 @@ test('core call failures leave a diagnostic line without message text', t => {
   assert.match(line, /database is locked/);
 });
 
+test('miss wording reaches existing QQ personas even when auto recall is disabled, stays fixed and leaves non-QQ sessions alone', t => {
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-miss-manners-'));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const prefsPath = join(folder, 'prefs.json');
+  writeFileSync(prefsPath, JSON.stringify({ sessionIds: {
+    'qqbot:bot:c2c:person': 'private', 'qqbot:bot:group:room': 'group',
+  } }));
+  const sections = {};
+  const handlers = {};
+  const cleanups = [];
+  const dispose = () => { for (const cleanup of cleanups.splice(0)) cleanup(); };
+  apply({ on: (name, fn) => { handlers[name] = fn; }, effect: fn => { cleanups.push(fn()); },
+    systemPrompt: { context: spec => { sections[spec.name] = spec; } }, tools: { register() {} } },
+  { projectDir: dirname(dirname(fileURLToPath(import.meta.url))), dbPath: join(folder, 'archive.sqlite'),
+    prefsPath, autoRecall: false, bubbleDelay: false, diary: false, diaryClock: false, boardNotes: false, prepare: false });
+  t.after(dispose);
+  const manners = sections['xuyi-memory:recall-manners'];
+  const read = id => manners.text({ agent: { id } });
+  assert.equal(manners.interpolate, false);
+  assert.match(read('private'), /自身经历以实际身份或明确角色设定为准/);
+  assert.match(read('private'), /缺少依据时不猜测/);
+  assert.match(read('private'), /没查到不等于对方没说过/);
+  assert.equal(read('private'), read('group'));
+  assert.equal(read('not-qq'), '');
+  const before = read('private');
+  handlers['session/event']({ id: 'private' }, { type: 'turn/start' });
+  assert.equal(read('private'), before);
+  dispose();
+  assert.equal(read('private'), '');
+});
+
+test('empty lookup returns uncertainty wording while known facts remain available', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-miss-result-'));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const prefsPath = join(folder, 'prefs.json');
+  writeFileSync(prefsPath, JSON.stringify({ sessionIds: { 'qqbot:bot:c2c:person': 's1' } }));
+  const handlers = {};
+  let tool;
+  apply({ on: (name, fn) => { handlers[name] = fn; }, systemPrompt: { context() {} },
+    tools: { register: spec => { tool = spec; } } },
+  { projectDir: dirname(dirname(fileURLToPath(import.meta.url))), dbPath: join(folder, 'archive.sqlite'),
+    prefsPath, bubbleDelay: false, diary: false, diaryClock: false, boardNotes: false, prepare: false });
+  t.after(() => handlers.dispose());
+  const send = event => handlers['session/event']({ id: 's1' }, event);
+  const call = query => tool.execute({ query }, { agent: { id: 's1' } });
+  send({ type: 'turn/start' });
+  assert.match(await call('我小时候上的小学叫什么名字'), /没有找到可用原文。.*缺少依据时不猜测/);
+  send(user(1, '我的猫叫栗子。'));
+  assert.match(await call('我的猫叫什么'), /栗子/);
+});
+
 test('the recall tool tells the model not to volunteer memories or mention looking them up', () => {
   let tool;
   apply({ on: () => {}, systemPrompt: { context: () => {} }, tools: { register: spec => { tool = spec; } } },
@@ -474,6 +530,7 @@ test('the recall tool tells the model not to volunteer memories or mention looki
   assert.match(tool.description, /打招呼、闲聊、他没提到的事都不要查/);
   assert.match(tool.description, /不要拿来当开场白/);
   assert.match(tool.description, /不要提「翻了一下」/);
+  assert.match(tool.description, /缺少依据时不猜测/);
 });
 
 test('fallback interpreter comes from pyvenv.cfg on Windows only and tolerates stray quotes', () => {
@@ -550,34 +607,7 @@ test('sessionSnapshot:false keeps new sessions silent on a greeting', async t =>
   assert.equal(context.text({ agent: { id: 's2' } }), '');
 });
 
-test('bubble count is rolled by the adapter, shaped by the message and never repeats three times', () => {
-  // A tiny seeded generator so the distribution check is deterministic.
-  const lcg = seed => () => (seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296;
-  const share = (text, n = 6000) => {
-    const random = lcg(7), counts = [0, 0, 0];
-    for (let i = 0; i < n; i++) counts[pickBubbleCount(text, [], random) - 1]++;
-    return counts.map(c => c / n);
-  };
-  const tiny = share('嗯'), medium = share('今天又加班好烦啊'), long = share('今天下班路上碰到一个很久没见的同学，聊了半天，说他换了工作还搬了家');
-  assert.ok(tiny[0] > 0.6 && tiny[2] < 0.08, JSON.stringify(tiny));          // 一两个字：多半一条
-  assert.ok(long[2] > 0.2 && long[0] < 0.35, JSON.stringify(long));            // 长话：更常多说几条
-  assert.ok(medium.every(p => p > 0.05), JSON.stringify(medium));             // 中等：一二三条都会出现
-  const excited = share('我中奖了！！哈哈哈');
-  assert.ok(excited[2] > share('我中奖了')[2], 'excitement shifts weight toward more bubbles');
-  // 连着两次同样的条数后，第三次不再出现同一个数
-  for (const same of [1, 2, 3]) {
-    const random = lcg(11);
-    for (let i = 0; i < 500; i++) assert.notEqual(pickBubbleCount('今天降温了啊哈哈', [same, same], random), same);
-  }
-  assert.equal(pickBubbleCount('嗯', [], () => 0), 1);
-  assert.equal(pickBubbleCount('今天下班路上碰到一个很久没见的同学，聊了半天，说他换了工作还搬了家', [], () => 0.999), 3);
-  assert.match(bubbleHint(1), /只发一条/);
-  assert.match(bubbleHint(2), /发两条/);
-  assert.match(bubbleHint(3), /发三条/);
-  assert.doesNotMatch(bubbleHint(2), /续忆|档案|检索|系统/);
-});
-
-test('each private turn gets one bubble hint in the prompt, rolled from that turn\'s message', async t => {
+test('private turns never receive a message count even with legacy bubble settings', async t => {
   const folder = mkdtempSync(join(tmpdir(), 'xuyi-bubble-'));
   t.after(() => rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
   const prefsPath = join(folder, 'prefs.json');
@@ -587,71 +617,15 @@ test('each private turn gets one bubble hint in the prompt, rolled from that tur
   apply({ on: (name, fn) => { if (name === 'agent/pre-step') hooks.push(fn); else sections[name] = fn; },
     systemPrompt: { context: spec => { sections[spec.name] = spec; } }, tools: { register: () => {} } },
   { projectDir: dirname(dirname(fileURLToPath(import.meta.url))), dbPath: join(folder, 'memory.sqlite'),
-    prefsPath, sessionSnapshot: false, bubbleRandom: () => 0 });
+    prefsPath, sessionSnapshot: false, bubbleHint: true, bubbleRandom: () => 0 });
   sections['session/event']({ id: 'b1' }, { type: 'turn/start' });
-  const hint = () => sections['xuyi-memory:bubbles'].text({ agent: { id: 'b1' } });
-  assert.equal(hint(), '');                       // 还没看到这一轮的消息
   const message = user(1, '嗯').data;
   const decision = { kind: 'enter', messages: [message] };
   for (const hook of hooks) await hook({ agent: { id: 'b1' }, messages: [message], signal: new AbortController().signal }, async () => decision);
-  assert.match(hint(), /只发一条/);               // bubbleRandom=0 → 一条
-  const again = user(2, '再来').data;
-  for (const hook of hooks) await hook({ agent: { id: 'b1' }, messages: [message, again], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [message, again] }));
-  assert.match(hint(), /只发一条/);               // 同一轮的后续步骤不重掷
-  sections['session/event']({ id: 'b1' }, { type: 'turn/end' });
-  assert.equal(hint(), '');
-  // 群聊/未识别的会话不带提示
-  sections['session/event']({ id: 'group' }, { type: 'turn/start' });
-  assert.equal(sections['xuyi-memory:bubbles'].text({ agent: { id: 'group' } }), '');
-});
-
-test('the bubble count holds for several turns so the prompt does not change every turn', async t => {
-  // DSH 每遇到和上一轮不同的提示就往对话里追加一整份，旧的不删。每轮重掷会让长对话涨得飞快。
-  const folder = mkdtempSync(join(tmpdir(), 'xuyi-hold-'));
-  t.after(() => rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
-  const prefsPath = join(folder, 'prefs.json');
-  const map = id => writeFileSync(prefsPath, JSON.stringify({ sessionIds: { 'qqbot:bot:c2c:person': id } }));
-  const run = (hold, rolls, id) => {
-    map(id);
-    const sections = {}, hooks = [];
-    let roll = 0;
-    apply({ on: (name, fn) => { if (name === 'agent/pre-step') hooks.push(fn); else sections[name] = fn; },
-      systemPrompt: { context: spec => { sections[spec.name] = spec; } }, tools: { register: () => {} } },
-    { projectDir: dirname(dirname(fileURLToPath(import.meta.url))), dbPath: join(folder, id + '.sqlite'), prefsPath,
-      sessionSnapshot: false, autoRecall: false, diary: false, bubbleRandom: () => rolls[roll++ % rolls.length],
-      ...(hold === undefined ? {} : { bubbleHold: hold }) });
-    t.after(() => sections.dispose());
-    return async (session, turns) => {
-      const hints = [];
-      for (let i = 0; i < turns; i++) {
-        sections['session/event']({ id: session }, { type: 'turn/start' });
-        const message = user(i + 1, '今天下班路上碰到一个很久没见的同学').data;
-        for (const hook of hooks) await hook({ agent: { id: session }, messages: [message], signal: new AbortController().signal },
-          async () => ({ kind: 'enter', messages: [message] }));
-        hints.push(sections['xuyi-memory:bubbles'].text({ agent: { id: session } }));
-        sections['session/event']({ id: session }, { type: 'turn/end' });
-      }
-      return hints;
-    };
-  };
-  const changes = hints => hints.filter((hint, i) => i > 0 && hint !== hints[i - 1]).length;
-  // 掷出来依次是一条、三条、一条……：默认 8 轮才重掷一次，16 轮里提示最多变 1 次。
-  const held = await run(undefined, [0, 0.999], 'h1')('h1', 16);
-  assert.ok(held.every(Boolean));
-  assert.deepEqual(held.slice(0, 8), Array(8).fill(held[0]));
-  assert.deepEqual(held.slice(8), Array(8).fill(held[8]));
-  assert.notEqual(held[0], held[8]);
-  assert.equal(changes(held), 1);
-  // bubbleHold: 1 就是以前的每轮重掷。
-  const every = await run(1, [0, 0.999], 'h2')('h2', 16);
-  assert.equal(changes(every), 15);
-  // 新会话重新掷，不沿用上一个会话剩下的轮数。
-  const next = run(8, [0.999, 0], 'h3');
-  const first = await next('h3', 3);
-  map('h4');
-  const fresh = await next('h4', 1);
-  assert.match(first[2], /发三条/);
-  assert.match(fresh[0], /只发一条/);
+  assert.equal(sections['xuyi-memory:bubbles'], undefined);
+  for (const section of Object.values(sections)) {
+    if (section.text) assert.doesNotMatch(section.text({ agent: { id: 'b1' } }), /这一轮.*条|每条一行|就说「/);
+  }
 });
 
 test('typing delay follows the bubble length and stays within a human range', () => {
@@ -962,6 +936,13 @@ test('runtime: a registered dev project keeps priority; otherwise the package ru
     assert.ok(found.env.PYTHONPATH.startsWith(join(pkg, 'py') + (platform === 'win32' ? ';' : ':')), found.env.PYTHONPATH);
     assert.equal(found.env.PYTHONUTF8, '1');
     assert.equal(found.env.PYTHONNOUSERSITE, '1');
+    const env = { DSH_HOME: join(home, 'custom dsh') };
+    assert.equal(rt({}, env).python, found.python);
+    const relocated = dshPython(home, platform, env.DSH_HOME);
+    files.add(posix(relocated));
+    assert.equal(rt({}, env).python, relocated);
+    assert.equal(rt({ python: '/p' }, env).python, '/p');
+    assert.equal(rt({}, { ...env, XUYI_PYTHON: '/p2' }).python, '/p2');
     // 显式指定的解释器优先。
     assert.equal(rt({ python: '/x/py' }).python, '/x/py');
     assert.equal(rt({}, { XUYI_PYTHON: '/y/py' }).python, '/y/py');
@@ -1131,6 +1112,50 @@ test('diary route: every /xuyi request goes through the DSH access check first',
   assert.equal(calls.length, 1);
 });
 
+test('diary route: DSH admit requires a peer and never retries a denial via legacy auth', async () => {
+  const { guardRoute } = await import('./index.js');
+  const req = { url: '/xuyi/', method: 'GET', headers: { cookie: 'test=1' } };
+  let legacy = 0, entered = 0, seen;
+  const run = async admit => {
+    const res = fakeRes();
+    await guardRoute(() => ({ admit, requestRejection() { legacy++; } }), (request, response) => {
+      entered++;
+      response.writeHead(200);
+      response.end('ok');
+    })(req, res);
+    return res.status;
+  };
+  assert.equal(await run(request => { seen = request; return { peer: {} }; }), 200);
+  assert.equal(seen, req);
+  for (const rejection of [401, 403, 503]) {
+    assert.equal(await run(() => ({ rejection })), rejection);
+  }
+  for (const result of [null, undefined, {}, { peer: false }, { rejection: 0 }, { rejection: 200, peer: {} }]) {
+    assert.equal(await run(() => result), 503);
+  }
+  assert.equal(await run(() => { throw new Error('unavailable'); }), 503);
+  assert.equal(legacy, 0);
+  assert.equal(entered, 1);
+});
+
+test('diary route: a live WebServer peer is already authenticated, a stale or invalid one is refused', async () => {
+  const { guardRoute } = await import('./index.js');
+  const life = new AbortController();
+  const peer = { id: 'test', principal: { kind: 'owner' }, signal: life.signal };
+  let hits = 0;
+  const handler = guardRoute(() => undefined, (req, res) => { hits++; res.writeHead(200); res.end('ok'); });
+  const run = current => {
+    const res = fakeRes();
+    handler({ headers: { peer: 'test' } }, res, current);
+    return res.status;
+  };
+  assert.equal(run(peer), 200);
+  life.abort();
+  assert.equal(run(peer), 401);
+  for (const invalid of [null, {}, undefined, { id: 'test' }]) assert.equal(run(invalid), 503);
+  assert.equal(hits, 1);
+});
+
 test('diary route: the plugin mounts /xuyi behind the DSH access check', async () => {
   const registered = [];
   const handlers = {};
@@ -1144,6 +1169,7 @@ test('diary route: the plugin mounts /xuyi behind the DSH access check', async (
   } catch { /* 这里只看路由有没有被挂上 */ }
   const route = registered.find(item => item.path === '/xuyi');
   assert.ok(route, "没挂上 /xuyi");
+  assert.equal(route.auth, "required");
   const res = fakeRes();
   await route.handler({ url: '/xuyi/api/board', method: 'GET', headers: { host: '127.0.0.1:3000' } }, res);
   assert.equal(res.status, 503, '没有 DSH 的检查服务时，续忆的接口不能放行');
@@ -1230,8 +1256,8 @@ test('diary lives in the left sidebar next to QQ and plugins, not in the session
 });
 
 test('right after install: if setup is not finished, DSH switches to the 续忆 page once', async () => {
-  const run = async (state, binding) => {
-    const { mod, slotsOf } = loadClient({ fetch: async path => ({
+  const run = async (state, binding, modal = false) => {
+    const { mod, slotsOf } = loadClient({ document: { querySelector: () => modal ? {} : null }, fetch: async path => ({
       ok: true, json: async () => path === '/qqbot/im-qqbot/bind' ? binding : state,
     }) });
     const selected = [];
@@ -1247,8 +1273,9 @@ test('right after install: if setup is not finished, DSH switches to the 续忆 
     run(saved, { phase: 'bound' }),
     run({ ...saved, health: { recording: false, recall: false, ok: false } }, { phase: 'bound' }),
     run(saved, { phase: 'waiting' }),
+    run(saved, { phase: 'waiting' }, true),
   ]);
-  assert.deepEqual(results, [['xuyi-diary'], [], ['xuyi-diary'], ['xuyi-diary']]);
+  assert.deepEqual(results, [['xuyi-diary'], [], ['xuyi-diary'], ['xuyi-diary'], []]);
 });
 
 test('the guide renders a new QQ QR code even when prior chats and a persona are saved', () => {
@@ -1406,19 +1433,80 @@ test('the guide celebrates only after recall works and opens the memory tab from
   assert.deepEqual(events, ['closed', 'memory']);
 });
 
+function mockPresetButton(name) {
+  const card = { on: false, classList: { toggle(key, value) { assert.equal(key, 'on'); card.on = value; } } };
+  return { dataset: { name }, parentElement: card, setAttribute(key, value) { this[key] = value; } };
+}
+
+test('only the unconfigured wizard preselects DeepSeek and waits for confirmation', async () => {
+  const page = readFileSync(new URL('../xuyi/board.html', import.meta.url), 'utf8');
+  const script = page.slice(page.indexOf('function personaBlock'), page.indexOf('function hourBlock'));
+  const render = new Function('setupState', 'bindState', 'esc', 'say', 'setupPost', 'refreshSetup', 'box', 'wizard',
+    script + 'personaBlock(box, "test", { wizard, onSaved() {} });');
+  const posts = [];
+  const presets = [{ name: 'aojiao', label: '嘴硬心软' }, { name: 'deepseek', label: '大肥鱼' }];
+  const yes = { focus() {} }, no = {}, question = {}, group = { value: 'mention' };
+  const buttons = presets.map(({ name }) => mockPresetButton(name));
+  const confirm = { querySelector: key => ({ '[data-no]': no, '[data-yes]': yes, '[data-question]': question })[key] };
+  const editor = { querySelector: () => ({}) };
+  const box = {
+    querySelector: key => ({ '.persona-editor': editor, '[data-confirm]': confirm, '[data-group]': group })[key] ?? {},
+    querySelectorAll: key => key === '[data-name]' ? buttons : [],
+  };
+  const draw = (persona, wizard = true, cards = presets) => {
+    render({ qq: { installed: true }, persona, presets: cards }, { phase: 'bound' }, String, () => {},
+      async (_, body) => { posts.push(body); return { ok: true, data: {} }; }, async () => {}, box, wizard);
+    return box.innerHTML;
+  };
+  const fresh = { configured: false };
+  for (const html of [draw(fresh, false), draw(undefined), draw(fresh, true, [presets[0]]),
+      draw({ configured: true, name: null }), draw({ configured: true, name: 'aojiao' })]) {
+    assert.doesNotMatch(html, /使用大肥鱼|大肥鱼 · 默认/);
+  }
+  assert.match(box.innerHTML, /data-name="aojiao" aria-pressed="true"/);
+  const first = draw(fresh);
+  assert.match(first, /data-name="deepseek" aria-pressed="true"><b>大肥鱼 · 默认/);
+  assert.ok(first.indexOf('大肥鱼 · 默认') < first.indexOf('嘴硬心软'));
+  assert.equal(presets[0].name, 'aojiao');
+  assert.ok(first.indexOf('data-confirm') > first.indexOf('data-group>'));
+  assert.equal(first.split('data-name="deepseek"').length, 2);
+  assert.equal(yes.textContent, '确认使用「大肥鱼」');
+  assert.equal(no.hidden, true);
+  for (const i of [0, 1, 0]) {
+    buttons[i].onclick();
+    assert.deepEqual(buttons.map(b => b.parentElement.on), [i === 0, i === 1]);
+    assert.equal(buttons[i]['aria-pressed'], 'true');
+    assert.equal(buttons[1-i]['aria-pressed'], 'false');
+    assert.equal(yes.textContent, `确认使用「${presets[i].label}」`);
+  }
+  no.onclick();
+  assert.equal(buttons[1].parentElement.on, true);
+  assert.equal(yes.textContent, '确认使用「大肥鱼」');
+  assert.deepEqual(posts, []);
+  for (const button of buttons) {
+    draw(fresh);
+    button.onclick();
+    yes.onclick();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.deepEqual(posts, presets.map(p => ({ name: p.name, groupReply: 'mention' })));
+});
+
 test('persona details preview without applying and save edits only when confirmed', async () => {
   const page = readFileSync(new URL('../xuyi/board.html', import.meta.url), 'utf8');
   const script = page.slice(page.indexOf('function personaBlock'), page.indexOf('function hourBlock'));
   const prompt = '【你是谁】\n你是个喜欢收集明信片的朋友。';
-  const preset = { name: 'postcard', label: '明信片朋友', description: '喜欢旅行', systemPrompt: prompt };
+  const preset = { name: 'postcard', label: '明信片朋友', description: '喜欢旅行', systemPrompt: prompt, directPrompt: prompt, groupPrompt: prompt + '\n\n保护隐私' };
   const other = { name: 'tea', label: '茶馆老板', description: '爱泡茶', systemPrompt: '你是茶馆老板。' };
   const detail = { dataset: { detail: '0' }, setAttribute: (key, value) => { detail[key] = value; }, focus() {} };
-  const choice = { dataset: { name: 'tea' } };
+  const choice = mockPresetButton('tea');
   const textarea = { focus() {} };
   const question = {}, yes = { focus() {} }, no = {};
   const confirmBox = { hidden: true, querySelector: s => ({ '[data-question]': question, '[data-yes]': yes, '[data-no]': no })[s] };
-  const elements = { textarea, label: {}, '[data-editor-hint]': {}, '[data-save-detail]': {}, '[data-close-detail]': {},
-    '[data-group]': { value: 'mention' }, '[data-own]': {}, '[data-confirm]': confirmBox };
+  const oldGroup = {};
+  const elements = { textarea, label: {}, '[data-legacy]': { querySelector: () => oldGroup },
+    '[data-editor-hint]': {}, '[data-save-detail]': {}, '[data-close-detail]': {},
+    '[data-group]': { value: 'mention' }, '[data-own]': {dataset:{},setAttribute() {}}, '[data-confirm]': confirmBox };
   const editor = { hidden: true, querySelector: selector => elements[selector] };
   const box = { querySelector: selector => selector === '.persona-editor' ? editor : elements[selector],
     querySelectorAll: selector => selector === '[data-detail]' ? [detail] : selector === '[data-name]' ? [choice] : [] };
@@ -1427,7 +1515,7 @@ test('persona details preview without applying and save edits only when confirme
   const run = new Function('setupState', 'bindState', 'esc', 'say', 'setupPost', 'refreshSetup', 'box', 'onSaved',
     script + 'personaBlock(box, "test", { onSaved });');
   run({ qq: { installed: true }, persona: { configured: true, name: preset.name, label: preset.label },
-    presets: [preset, other] },
+    styles: { group: "保护隐私" }, presets: [preset, other] },
   { phase: 'bound' }, String, (...args) => notices.push(args),
   async (path, body) => {
     posts.push([path, body]);
@@ -1437,16 +1525,24 @@ test('persona details preview without applying and save edits only when confirme
   // 点一下别的预设：只问，不换。取消就什么都不改。
   choice.onclick();
   assert.equal(confirmBox.hidden, false);
-  assert.match(question.textContent, /茶馆老板/);
-  assert.match(question.textContent, /明信片朋友/);
+  assert.equal(yes.textContent, '确认使用「茶馆老板」');
+  assert.equal(choice.parentElement.on, true);
   no.onclick();
+  assert.equal(choice.parentElement.on, false);
   assert.equal(confirmBox.hidden, true);
   assert.deepEqual(posts, []);
-  // 看详情不保存；改群聊设置先问，取消就退回原来的选项。
+  // 打开另一份详情时，旧的使用确认必须立即失效。
+  choice.onclick();
   detail.onclick();
+  assert.equal(confirmBox.hidden, true);
+  yes.onclick();
+  assert.deepEqual(posts, []);
   assert.equal(editor.hidden, false);
-  assert.equal(textarea.value, prompt);
+  assert.equal(textarea.value, preset.directPrompt);
   assert.equal(detail['aria-expanded'], 'true');
+  assert.equal(elements['[data-legacy]'].hidden, true);
+  assert.equal(box.innerHTML.match(/<textarea/g).length, 1);
+  assert.doesNotMatch(box.innerHTML, /私聊全文|群聊全文|人设正文/);
   textarea.value = '还没保存的文字';
   elements['[data-group]'].value = 'all';
   elements['[data-group]'].onchange();
@@ -1459,7 +1555,7 @@ test('persona details preview without applying and save edits only when confirme
   assert.deepEqual(posts, []);
   // 改过的设定：先问，确定后才保存；保存失败编辑框保持打开。
   detail.onclick();
-  assert.equal(textarea.value, prompt);
+  assert.equal(textarea.value, preset.directPrompt);
   textarea.value = '  ';
   elements['[data-save-detail]'].onclick();
   assert.equal(confirmBox.hidden, true);
@@ -1479,8 +1575,20 @@ test('persona details preview without applying and save edits only when confirme
   elements['[data-save-detail]'].onclick();
   await yes.onclick();
   await new Promise(done => setImmediate(done));
-  assert.deepEqual(posts.at(-1), ['setup/persona', { text: edited, groupReply: 'mention' }]);
+  assert.deepEqual(posts.at(-1), ['setup/persona', { directPrompt: edited, groupPrompt: edited + '\n\n保护隐私', groupReply: 'mention' }]);
   assert.equal(saved, 1);
+  preset.groupPrompt = '旧版群聊自定义';
+  detail.onclick();
+  assert.equal(oldGroup.textContent, preset.groupPrompt);
+  assert.equal(elements['[data-legacy]'].hidden, false);
+  elements['[data-close-detail]'].onclick();
+  elements['[data-own]'].onclick();
+  assert.equal(textarea.value, '');
+  assert.equal(elements['[data-legacy]'].hidden, true);
+  textarea.value = '随心聊';
+  elements['[data-save-detail]'].onclick();
+  textarea.oninput();
+  assert.equal(confirmBox.hidden, true);
 });
 
 test('older hosts without a sidebar layout still get the diary as a header button', () => {
@@ -1788,9 +1896,9 @@ test('setup: QQ status and install go through the host plugin manager', async t 
     listBundles: async () => bundles,
     installBundle: async (spec, options) => { installs.push([spec, options]); bundles = [{ name: spec, enabled: true }]; return { application: 'applied' }; },
   };
-  const core = async args => args[0] === 'setup-state'
+  const core = async (args, input) => args[0] === 'setup-state'
     ? { persona: { configured: false }, presets: [{ name: 'wenrou', label: '温柔', description: 'd' }] }
-    : { applied: args[1], args };
+    : { applied: args[1], args, input };
   const setup = createSetup({ profileDir: folder, getPluginManager: () => pluginManager, core, prefsPath: join(folder, 'none.json') });
   let state = await setup.state();
   assert.equal(state.qq.installed, false);
@@ -1812,6 +1920,13 @@ test('setup: QQ status and install go through the host plugin manager', async t 
     ['--group-reply', 'all']);
   applied = await setup.persona({ name: 'wenrou', groupReply: '--profile' });   // 只认两个值，别的不进命令行
   assert.ok(!applied.args.includes('--group-reply'));
+  const pair = { directPrompt: '私聊专用', groupPrompt: '群聊专用' };
+  const full = await setup.persona(pair);
+  assert.equal(full.args[1], '--prompts');
+  assert.deepEqual(JSON.parse(full.input), pair);
+  assert.ok(!full.args.includes(pair.directPrompt));
+  await assert.rejects(setup.persona({ ...pair, groupPrompt: '  ' }), /群聊/);
+  await assert.rejects(setup.persona({ ...pair, directPrompt: '长'.repeat(12001) }), /私聊/);
   // 自己写的人设走临时文件，不进命令行；空的拒绝。
   applied = await setup.persona({ text: '你叫阿桃。' });
   assert.ok(applied.args.includes('--file'));
@@ -2356,6 +2471,24 @@ test('auto new: two messages at once rotate once, and any failure falls back to 
   assert.equal(installRotation(undefined, () => true), null);
 });
 
+test('auto new: a manual switch or a conversation becoming busy during archival cancels rotation', async () => {
+  const Manager = fakeQqManagerClass();
+  const manager = new Manager();
+  const off = installRotation(Manager, async ({ key, peerId }) => {
+    if (peerId === 'manual') await manager.remove('c2c', peerId);
+    if (peerId === 'live') manager.sessions.set(key, {});
+    if (peerId === 'opening') manager.inflight.set(key, {});
+    return true;
+  });
+  try {
+    assert.equal((await manager.getOrCreate('c2c', 'manual')).sessionId, 'session-new-1');
+    for (const peer of ['live', 'opening']) {
+      assert.equal((await manager.getOrCreate('c2c', peer)).sessionId, 'session-old-qqbot:app:c2c:' + peer);
+    }
+    assert.equal(manager.removed, 1); // 只有手动 /new 换了一次
+  } finally { off(); }
+});
+
 test('auto new: length comes from the last reply usage, only private chats, only after a quiet spell, and survives restarts', t => {
   const folder = mkdtempSync(join(tmpdir(), 'xuyi-length-'));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
@@ -2503,6 +2636,72 @@ test('history route: shows the count and imports only on an explicit same-origin
   assert.match(res.body.toString('utf8'), /读不到/);
 });
 
+test('history: skip ambiguous session IDs but still import other conversations once', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-history-ambiguous-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const prefsFile = join(folder, 'prefs.json');
+  writeFileSync(prefsFile, JSON.stringify({ sessionIds: {
+    'qqbot:app:c2c:u1': 'shared', 'qqbot:app:c2c:u2': 'shared', 'qqbot:app:c2c:u3': 'ok',
+  } }));
+  const persistence = fakePersistence({ shared: [user(1, '归属不明')], ok: [user(1, '正常消息')] });
+  const history = createHistory({ prefsFile, getPersistence: () => persistence, core: realCore(join(folder, 'm.sqlite')) });
+  const first = await history.scan();
+  assert.equal(first.pending, 1);
+  assert.equal(first.sessions, 1);
+  assert.equal((await history.importAll()).imported, 1);
+  assert.equal((await history.importAll()).imported, 0);
+  assert.ok(persistence.opened.every(([id]) => id === 'ok'));
+});
+
+test('auto new: unreadable history is not a successful empty read', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-settle-read-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const prefsFile = join(folder, 'prefs.json'), key = 'qqbot:app:c2c:u1';
+  writeFileSync(prefsFile, JSON.stringify({ sessionIds: { [key]: 'old' } }));
+  let closed = 0, read;
+  const history = createHistory({ prefsFile, getPersistence: () => ({
+    open: async () => ({ read, close: async () => { closed++; } }),
+  }), core: async () => assert.fail('no usable rows to ingest') });
+  for (const value of [null, {}, { events: null }, { events: 'invalid' }]) {
+    read = async () => value;
+    await assert.rejects(history.settle('old', key));
+  }
+  read = async () => { throw new Error('read failed'); };
+  await assert.rejects(history.settle('old', key));
+  for (const eventState of ['detached', 'shared-frozen']) {
+    read = async () => ({ eventState, events: [] });
+    assert.equal(await history.settle('old', key), 0);
+  }
+  assert.equal(closed, 7);
+});
+
+test('auto new: the previous session must uniquely belong to this contact throughout archival', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-settle-owner-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const prefsFile = join(folder, 'prefs.json'), key = 'qqbot:app:c2c:u1', other = 'qqbot:app:c2c:u2';
+  const save = sessionIds => writeFileSync(prefsFile, JSON.stringify({ sessionIds }));
+  let opens = 0, writes = 0;
+  const history = createHistory({ prefsFile, getPersistence: () => ({
+    open: async () => {
+      opens++;
+      return { read: async () => { save({ [key]: 'new' }); return { events: [user(1, '仅本人可见')] }; },
+        close: async () => {} };
+    },
+  }), core: async ([op]) => { if (op === 'known') return { known: 0 }; writes++; return ['inserted']; } });
+  await assert.rejects(history.settle('old', key)); // 映射文件缺失
+  writeFileSync(prefsFile, '{');
+  await assert.rejects(history.settle('old', key));
+  for (const map of [{ [key]: 'new' }, { [other]: 'old' }, { [key]: 'old', [other]: 'old' }]) {
+    save(map);
+    await assert.rejects(history.settle('old', key));
+  }
+  assert.equal(opens, 0);
+  save({ [key]: 'old' });
+  await assert.rejects(history.settle('old', key)); // 读取期间切换
+  assert.equal(opens, 1);
+  assert.equal(writes, 0);
+});
+
 test('auto new: what the old conversation holds goes into the archive before switching; if it cannot, no switch', async t => {
   const folder = mkdtempSync(join(tmpdir(), 'xuyi-autonew-history-'));
   t.after(() => rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
@@ -2533,6 +2732,10 @@ test('auto new: what the old conversation holds goes into the archive before swi
     { total: 2, known: 2 });                                                 // 换之前已经补进档案
   const blind = await run(undefined);                                        // 读不到旧对话：这次不换
   assert.equal(blind.sessionId, oldId);
+  const unavailable = await run(fakePersistence({}));                        // 有服务但打开失败，也不能换
+  assert.equal(unavailable.sessionId, oldId);
+  const empty = await run(fakePersistence({ [oldId]: [] }));
+  assert.equal(empty.sessionId, 'session-new-1');                            // 确实读到空列表则没什么可补
 });
 
 test('history page: tells how many lines from before the install are missing, imports on a click, and can be put off', async () => {
@@ -2595,4 +2798,76 @@ test('history page: tells how many lines from before the install are missing, im
   assert.match(bad.bar.className, /bad/);
   assert.match(bad.bar.innerHTML, /读不到 DSH 的对话记录.*再试/);
   assert.equal(bad.reloads.length, 0);
+});
+
+test('live persona: existing QQ agents receive only the saved scope prompt without a new session', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'xuyi-live-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const prefsPath = join(folder, 'prefs.json');
+  const ids = JSON.stringify({ sessionIds: { 'qqbot:bot:c2c:friend': 'dm', 'qqbot:bot:group:room': 'room' } });
+  writeFileSync(prefsPath, ids);
+  writeFileSync(join(folder, 'cordis.patch.yml'), '- id: im-qqbot\n  config: {}\n');
+  const hooks = {}, disposers = [];
+  let route;
+  const ctx = {
+    on(event, fn, options) {
+      if (event === 'system-prompt/assemble') assert.equal(options.prepend, true);
+      hooks[event] = fn;
+    },
+    get: key => key === 'connection' ? { admit: () => ({ peer: {} }) } : undefined,
+    effect: fn => disposers.push(fn()),
+    inject: (_, fn) => fn({ webServer: { register(spec) { route = spec.handler; } } }),
+    systemPrompt: { context() {} }, tools: { register() {} },
+  };
+  apply(ctx, { projectDir: dirname(dirname(fileURLToPath(import.meta.url))), homeDir: folder, dataDir: folder,
+    profileDir: folder, prefsPath, prepare: false, autoNew: false, boardNotes: false, diaryClock: false,
+    updateCheck: false, bubbleDelay: false });
+  t.after(() => { for (const dispose of disposers) dispose?.(); });
+  const dm = { id: 'dm' }, room = { id: 'room' };
+  const memory = { name: 'memory', text: 'previous context' };
+  const old = { name: 'qqbot:scope-prompt', order: 90, text: 'old' };
+  const original = { sections: [memory, old], tools: ['unchanged'] };
+  const assemble = (agent, input = original) => hooks['system-prompt/assemble']({}, { agent }, async () => input);
+  assert.equal(await assemble(dm), original);
+  const save = async body => {
+    const res = await post(route, '/xuyi/setup/persona', body);
+    assert.equal(res.status, 200, res.body.toString());
+    const data = JSON.parse(res.body);
+    assert.equal(data.live, true);
+    assert.equal(data.directPrompt, undefined);
+    return data;
+  };
+  const custom = await save({ directPrompt: '自定义私聊', groupPrompt: '独立群聊' });
+  assert.deepEqual(await assemble(dm), { ...original, sections: [memory, { ...old, text: '自定义私聊' }] });
+  assert.equal((await assemble(room)).sections[1].text, '独立群聊');
+  assert.equal((await assemble(room, { sections: [] })).sections[0].text, '独立群聊');
+  assert.equal(await assemble({ id: 'other' }), original);
+  assert.equal((await post(route, '/xuyi/setup/persona', { directPrompt: '' })).status, 400);
+  assert.equal((await assemble(dm)).sections[1].text, '自定义私聊');
+  await save({ name: 'deepseek' });
+  assert.match((await assemble(dm)).sections[1].text, /大肥鱼/);
+  assert.match((await assemble(room)).sections[1].text, /保护个人隐私/);
+  await save({ own: custom.own_id });
+  assert.equal((await assemble(dm)).sections[1].text, '自定义私聊');
+  assert.equal(old.text, 'old');
+  assert.equal(readFileSync(prefsPath, 'utf8'), ids);
+  writeFileSync(join(folder, 'cordis.patch.yml'), '[]');
+  assert.equal(await assemble(dm), original);
+});
+
+test('hot logic: equal-length npm files with the same mtime still swap', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'xuyi-equal-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'logic.mjs');
+  const write = n => {
+    writeFileSync(file, 'export function create(){return {version:' + n + '}}');
+    process.getBuiltinModule('fs').utimesSync(file, 499162500, 499162500);
+  };
+  write(1);
+  const loader = createLogicLoader({ file, boot: () => ({ version: 1 }) });
+  loader.start();
+  write(2);
+  await loader.reload();
+  assert.equal(loader.current.version, 2);
+  loader.stop();
 });
